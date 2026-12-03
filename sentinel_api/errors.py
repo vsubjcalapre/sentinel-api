@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from flask import Flask, jsonify
+from werkzeug.exceptions import HTTPException
+
+from sentinel_api.auth import (
+    InvalidBearerToken,
+    MissingBearerToken,
+    SessionAuthenticationNotConfigured,
+)
+from sentinel_api.database import DatabaseError
+from sentinel_api.envelope import make_envelope
+from sentinel_api.operation_codes import OperationCode
+
+
+def register_error_handlers(app: Flask) -> None:
+    @app.errorhandler(MissingBearerToken)
+    @app.errorhandler(InvalidBearerToken)
+    def handle_authentication_error(_error):
+        return jsonify(make_envelope(None, OperationCode.AUTH_REQUIRED)), 401
+
+    @app.errorhandler(SessionAuthenticationNotConfigured)
+    def handle_unconfigured_auth(_error):
+        return jsonify(make_envelope(None, OperationCode.AUTH_NOT_CONFIGURED)), 503
+
+    @app.errorhandler(DatabaseError)
+    def handle_database_error(error):
+        app.logger.error(
+            "Supabase Database API request failed: %s",
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return jsonify(make_envelope(None, OperationCode.DATABASE_UNAVAILABLE)), 503
+
+    @app.errorhandler(HTTPException)
+    def handle_http_error(error: HTTPException):
+        code = {
+            400: OperationCode.BAD_REQUEST,
+            401: OperationCode.AUTH_REQUIRED,
+            403: OperationCode.FORBIDDEN,
+            404: OperationCode.NOT_FOUND,
+            405: OperationCode.METHOD_NOT_ALLOWED,
+            413: OperationCode.PAYLOAD_TOO_LARGE,
+            429: OperationCode.RATE_LIMITED,
+            503: OperationCode.SERVICE_UNAVAILABLE,
+        }.get(error.code, OperationCode.INTERNAL_ERROR)
+        return jsonify(make_envelope(None, code)), error.code or 500
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(error: Exception):
+        app.logger.error(
+            "Unhandled request exception: %s",
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return jsonify(make_envelope(None, OperationCode.INTERNAL_ERROR)), 500

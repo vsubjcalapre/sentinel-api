@@ -1,0 +1,58 @@
+# Sentinel API development
+
+## Run locally
+
+From the repository root:
+
+```sh
+python3 -m pip install -r requirements.txt
+python3 app.py
+```
+
+The local server listens on `127.0.0.1:5000` by default. Set `PORT` to change the
+port. The health endpoint is `GET /api/health`.
+
+## Test
+
+```sh
+python3 -m pytest -q
+```
+
+Tests use a mocked Supabase Database API transport; they do not need a Supabase
+project or credentials.
+
+## Environment variables
+
+- `CORS_ALLOWED_ORIGINS`: comma-separated, explicit HTTP(S) origins. It defaults
+  to an empty allow-list. Wildcards are rejected.
+- `SUPABASE_URL`: project URL used by the database adapter.
+- `SUPABASE_ANON_KEY`: Supabase public/anonymous API key. Never put a service-role
+  key in this application.
+- `PORT`: optional local development port (default `5000`).
+
+Supabase settings are required only when constructing the database adapter. The
+health endpoint does not require or contact Supabase.
+
+## API rules
+
+- Define HTTP routes in `app.py`; keep shared logic in `sentinel_api/`.
+- Every response uses `{data, feedback: {opCode, message}}`. Register operation
+  codes and their plain client-facing messages only in
+  `sentinel_api/operation_codes.py`.
+- Never return exception text to clients. Unexpected and database exceptions
+  are logged server-side; do not log request bodies, IP addresses, or bearer
+  tokens.
+- Configure browser origins through `CORS_ALLOWED_ORIGINS`; do not use `*`.
+- Session authentication is intentionally fail-closed until a verifier and
+  sign-in contract are specified. A parsed bearer token alone is not a session.
+- Use the Supabase anon key with the caller's bearer token so database RLS
+  remains active. Never use a service-role key for client-scoped requests.
+- The database adapter allows one page of at most 100 rows or one batch of at
+  most 100 rows per call, with a 3-second network timeout. Vercel's function
+  timeout is set to 10 seconds; keep request work bounded below that limit.
+- Batch writes use the schema's unique `uuid` with PostgREST merge-upsert. The
+  same request can be replayed without inserting duplicate rows. Enforce
+  ownership and workflow rules in database RLS and business logic before adding
+  write routes.
+- The schema source is `../sentinel-specs/development/migration/`; read
+  `../sentinel-specs/analysis/business-logic-v1.1.md` for product behavior.
