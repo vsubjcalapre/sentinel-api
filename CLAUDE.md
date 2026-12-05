@@ -18,20 +18,20 @@ port. The health endpoint is `GET /api/health`.
 python3 -m pytest -q
 ```
 
-Tests use a mocked Supabase Database API transport; they do not need a Supabase
+Tests mock the Supabase client and HTTP transport; they do not need a Supabase
 project or credentials.
 
 ## Environment variables
 
 - `CORS_ALLOWED_ORIGINS`: comma-separated, explicit HTTP(S) origins. It defaults
   to an empty allow-list. Wildcards are rejected.
-- `SUPABASE_URL`: project URL used by the database adapter.
-- `SUPABASE_ANON_KEY`: Supabase public/anonymous API key. Never put a service-role
-  key in this application.
+- `SUPABASE_URL`: project URL used by the Supabase client.
+- `SUPABASE_KEY`: Supabase service-role key used by server-side database calls.
+  Keep it secret; never expose it to browser or Android clients.
 - `PORT`: optional local development port (default `5000`).
 
-Supabase settings are required only when constructing the database adapter. The
-health endpoint does not require or contact Supabase.
+Supabase settings are loaded from `.env` for local development and are required
+for database access, including `GET /api/health`.
 
 ## API rules
 
@@ -45,11 +45,13 @@ health endpoint does not require or contact Supabase.
 - Configure browser origins through `CORS_ALLOWED_ORIGINS`; do not use `*`.
 - Session authentication is intentionally fail-closed until a verifier and
   sign-in contract are specified. A parsed bearer token alone is not a session.
-- Use the Supabase anon key with the caller's bearer token so database RLS
-  remains active. Never use a service-role key for client-scoped requests.
+- Use `get_supabase(require_server_key=True)` for server-side database calls.
+  Client-scoped queries may override the Authorization header with a verified
+  caller token; never expose the service-role key to clients.
 - The database adapter allows one page of at most 100 rows or one batch of at
-  most 100 rows per call, with a 3-second network timeout. Vercel's function
-  timeout is set to 10 seconds; keep request work bounded below that limit.
+  most 100 rows per call. Supabase requests use HTTP/1.1 and share a process-wide
+  limit of six concurrent requests. Vercel's function timeout is set to 10
+  seconds; keep request work bounded below that limit.
 - Batch writes use the schema's unique `uuid` with PostgREST merge-upsert. The
   same request can be replayed without inserting duplicate rows. Enforce
   ownership and workflow rules in database RLS and business logic before adding
