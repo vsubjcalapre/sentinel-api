@@ -28,10 +28,17 @@ project or credentials.
 - `SUPABASE_URL`: project URL used by the Supabase client.
 - `SUPABASE_KEY`: Supabase service-role key used by server-side database calls.
   Keep it secret; never expose it to browser or Android clients.
+- `CODE_NAME_WEB_PROXY_KEY`: shared secret required by web-only routes in
+  production.
+- `CODE_NAME_API_PROXY_KEY`: response proof sent to the trusted web proxy.
+- `CORS_ALLOWED_ORIGINS`: explicit allow-list of browser origins. Do not use
+  `*`; the local example allows the production web origin.
 - `PORT`: optional local development port (default `5000`).
 
 Supabase settings are loaded from `.env` for local development and are required
 for database access, including `GET /api/health`.
+The web proxy keys are loaded from `.env` locally. In Vercel, web-only routes
+reject requests without the matching web proxy key.
 
 ## API rules
 

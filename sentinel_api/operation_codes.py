@@ -19,6 +19,7 @@ class OperationCode(str, Enum):
     PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
     RATE_LIMITED = "RATE_LIMITED"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    WEB_PROXY_FORBIDDEN = "WEB_PROXY_FORBIDDEN"
 
 
 OPERATION_MESSAGES = MappingProxyType(
@@ -37,5 +38,8 @@ OPERATION_MESSAGES = MappingProxyType(
         OperationCode.PAYLOAD_TOO_LARGE: "The request payload is too large.",
         OperationCode.RATE_LIMITED: "Too many requests.",
         OperationCode.SERVICE_UNAVAILABLE: "The service is temporarily unavailable.",
+        OperationCode.WEB_PROXY_FORBIDDEN: (
+            "This route is available only through the web application."
+        ),
     }
 )

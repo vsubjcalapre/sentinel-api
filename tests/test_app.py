@@ -36,6 +36,9 @@ class FakeSupabase:
 @pytest.fixture(autouse=True)
 def mock_supabase(monkeypatch):
     monkeypatch.setattr(app_module, "get_supabase", lambda **_kwargs: FakeSupabase())
+    monkeypatch.delenv("VERCEL_ENV", raising=False)
+    monkeypatch.delenv("CODE_NAME_WEB_PROXY_KEY", raising=False)
+    monkeypatch.setenv("CODE_NAME_API_PROXY_KEY", "api-response-secret")
 
 
 def make_app():
@@ -50,6 +53,7 @@ def test_health_uses_standard_envelope():
     response = make_app().test_client().get("/api/health")
 
     assert response.status_code == 200
+    assert response.headers["X-Code-Name-Api-Proxy-Key"] == "api-response-secret"
     assert response.get_json() == {
         "data": {"status": "ok"},
         "feedback": {
@@ -71,6 +75,50 @@ def test_health_returns_unavailable_when_supabase_query_fails(monkeypatch):
         OperationCode.DATABASE_UNAVAILABLE.value
     )
     assert "private database detail" not in response.get_data(as_text=True)
+
+
+def test_web_proxy_guard_fails_closed_when_key_is_missing_in_vercel(monkeypatch):
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    response = make_app().test_client().get(
+        "/api/health",
+        headers={"Origin": "https://client.example"},
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["feedback"]["opCode"] == (
+        OperationCode.WEB_PROXY_FORBIDDEN.value
+    )
+    assert response.get_json()["feedback"]["message"] == (
+        "This route is available only through the web application."
+    )
+    assert response.get_json()["feedback"]["opCode"] != OperationCode.AUTH_REQUIRED.value
+    assert response.headers["X-Code-Name-Api-Proxy-Key"] == "api-response-secret"
+
+
+def test_web_proxy_guard_rejects_wrong_key(monkeypatch):
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("CODE_NAME_WEB_PROXY_KEY", "expected-web-key")
+    response = make_app().test_client().get(
+        "/api/health",
+        headers={"X-Code-Name-Web-Proxy-Key": "wrong-web-key"},
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["feedback"]["opCode"] == (
+        OperationCode.WEB_PROXY_FORBIDDEN.value
+    )
+
+
+def test_web_proxy_guard_accepts_matching_key(monkeypatch):
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("CODE_NAME_WEB_PROXY_KEY", "expected-web-key")
+    response = make_app().test_client().get(
+        "/api/health",
+        headers={"X-Code-Name-Web-Proxy-Key": "expected-web-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["feedback"]["opCode"] == OperationCode.HEALTH_OK.value
 
 
 def test_allowlisted_origin_receives_cors_headers():

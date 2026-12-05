@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import os
 
 from flask import Flask, request
@@ -11,6 +12,9 @@ from sentinel_api.envelope import make_envelope
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.supabase_client import get_supabase
 
+WEB_PROXY_HEADER = "X-Code-Name-Web-Proxy-Key"
+API_PROXY_HEADER = "X-Code-Name-Api-Proxy-Key"
+
 
 def create_app(settings: Settings | None = None) -> Flask:
     app = Flask(__name__)
@@ -19,8 +23,29 @@ def create_app(settings: Settings | None = None) -> Flask:
 
     register_error_handlers(app)
 
+    @app.before_request
+    def require_web_proxy_key():
+        if request.endpoint != "health":
+            return None
+
+        expected_key = os.environ.get("CODE_NAME_WEB_PROXY_KEY", "").strip()
+        if not expected_key and not os.environ.get("VERCEL_ENV", "").strip():
+            return None
+
+        provided_key = request.headers.get(WEB_PROXY_HEADER, "")
+        if expected_key and hmac.compare_digest(
+            expected_key.encode("utf-8"),
+            provided_key.encode("utf-8"),
+        ):
+            return None
+        return make_envelope(None, OperationCode.WEB_PROXY_FORBIDDEN), 403
+
     @app.after_request
     def apply_cors(response):
+        api_proxy_key = os.environ.get("CODE_NAME_API_PROXY_KEY", "").strip()
+        if api_proxy_key:
+            response.headers[API_PROXY_HEADER] = api_proxy_key
+
         origin = request.headers.get("Origin")
         if origin is not None:
             response.vary.add("Origin")
