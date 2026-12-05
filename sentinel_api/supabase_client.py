@@ -73,7 +73,7 @@ def _is_server_key(key: str) -> bool:
 @lru_cache(maxsize=None)
 def _client_for(url: str, key: str) -> Client:
     http_client = httpx.Client(
-        timeout=3.0,
+        timeout=1.25,
         http1=True,
         http2=False,
         transport=_GatedRetryTransport(),

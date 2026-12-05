@@ -11,21 +11,35 @@ from sentinel_api.errors import register_error_handlers
 from sentinel_api.envelope import make_envelope
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.supabase_client import get_supabase
+from sentinel_api.database import SupabaseDatabase
 
 WEB_PROXY_HEADER = "X-Code-Name-Web-Proxy-Key"
 API_PROXY_HEADER = "X-Code-Name-Api-Proxy-Key"
 
 
-def create_app(settings: Settings | None = None) -> Flask:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    database: SupabaseDatabase | None = None,
+    session_verifier=None,
+) -> Flask:
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
     app_settings = settings or Settings.from_environment()
     app.config["CORS_ALLOWED_ORIGINS"] = app_settings.cors_allowed_origins
+    app.config["DATABASE"] = database or SupabaseDatabase()
+    if session_verifier is not None:
+        app.config["SESSION_VERIFIER"] = session_verifier
 
     register_error_handlers(app)
 
     @app.before_request
     def require_web_proxy_key():
-        if request.endpoint != "health":
+        if (
+            request.endpoint != "health"
+            and not request.headers.get("Origin")
+            and not request.headers.get(WEB_PROXY_HEADER)
+        ):
             return None
 
         expected_key = os.environ.get("CODE_NAME_WEB_PROXY_KEY", "").strip()
@@ -83,6 +97,31 @@ def create_app(settings: Settings | None = None) -> Flask:
             raise DatabaseError("Supabase health query failed") from error
 
         return make_envelope({"status": "ok"}, OperationCode.HEALTH_OK)
+
+    from sentinel_api.features.ai_analysis import blueprint as ai_blueprint
+    from sentinel_api.features.media import blueprint as media_blueprint
+    from sentinel_api.features.observations import blueprint as observations_blueprint
+    from sentinel_api.features.profile import blueprint as profile_blueprint
+    from sentinel_api.features.public_exploration import (
+        blueprint as public_exploration_blueprint,
+    )
+    from sentinel_api.features.reports import blueprint as reports_blueprint
+    from sentinel_api.features.retention import blueprint as retention_blueprint
+    from sentinel_api.features.reviews import blueprint as reviews_blueprint
+    from sentinel_api.features.sync import blueprint as sync_blueprint
+
+    for blueprint in (
+        ai_blueprint,
+        media_blueprint,
+        observations_blueprint,
+        profile_blueprint,
+        public_exploration_blueprint,
+        reports_blueprint,
+        retention_blueprint,
+        reviews_blueprint,
+        sync_blueprint,
+    ):
+        app.register_blueprint(blueprint)
 
     return app
 
