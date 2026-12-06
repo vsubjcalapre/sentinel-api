@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 import httpx
+import pytest
 
 import sentinel_api.supabase_client as supabase_client
 
@@ -31,21 +31,22 @@ def clear_client_cache():
 @pytest.mark.parametrize(
     ("url", "key", "missing"),
     [
-        ("https://sentinel.supabase.co", None, "SUPABASE_KEY"),
+        ("https://sentinel.supabase.co", None, "SUPABASE_SERVICE_ROLE_KEY"),
         (None, "sb_secret_test", "SUPABASE_URL"),
     ],
 )
 def test_missing_environment_variable_returns_plain_error(
     monkeypatch, url, key, missing
 ):
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
     if url is None:
         monkeypatch.delenv("SUPABASE_URL", raising=False)
     else:
         monkeypatch.setenv("SUPABASE_URL", url)
     if key is None:
-        monkeypatch.delenv("SUPABASE_KEY", raising=False)
+        monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
     else:
-        monkeypatch.setenv("SUPABASE_KEY", key)
+        monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", key)
 
     with pytest.raises(ValueError, match=f"{missing} is required"):
         supabase_client.get_supabase()
@@ -60,11 +61,34 @@ def test_missing_environment_variable_returns_plain_error(
     ],
 )
 def test_server_connection_refuses_non_service_role_key(monkeypatch, key):
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co")
-    monkeypatch.setenv("SUPABASE_KEY", key)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", key)
 
     with pytest.raises(ValueError, match="service-role key"):
-        supabase_client.get_supabase(require_server_key=True)
+        supabase_client.get_supabase()
+
+
+def test_server_connection_refuses_disabling_server_key_requirement():
+    with pytest.raises(ValueError, match="SUPABASE_SERVICE_ROLE_KEY is required"):
+        supabase_client.get_supabase(require_server_key=False)
+
+
+def test_server_connection_supports_deprecated_supabase_key_fallback(monkeypatch):
+    calls = []
+
+    def create_mock_client(url, key, *, options):
+        calls.append((url, key, options))
+        return SimpleNamespace(table=lambda _name: FakeQuery())
+
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co/")
+    monkeypatch.setenv("SUPABASE_KEY", "sb_secret_legacy")
+    monkeypatch.setattr(supabase_client, "create_client", create_mock_client)
+
+    supabase_client.get_supabase()
+
+    assert calls[0][0:2] == ("https://sentinel.supabase.co", "sb_secret_legacy")
 
 
 def test_server_connection_uses_cached_client_with_mock_database(monkeypatch):
@@ -78,11 +102,12 @@ def test_server_connection_uses_cached_client_with_mock_database(monkeypatch):
         clients.append(client)
         return client
 
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co/")
-    monkeypatch.setenv("SUPABASE_KEY", "sb_secret_test")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_test")
     monkeypatch.setattr(supabase_client, "create_client", create_mock_client)
 
-    first = supabase_client.get_supabase(require_server_key=True)
+    first = supabase_client.get_supabase()
     second = supabase_client.get_supabase(require_server_key=True)
     result = first.table("privacy_notice").select("id").limit(1).execute()
 
@@ -91,8 +116,8 @@ def test_server_connection_uses_cached_client_with_mock_database(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0:2] == ("https://sentinel.supabase.co", "sb_secret_test")
 
-    monkeypatch.setenv("SUPABASE_KEY", "sb_secret_another")
-    third = supabase_client.get_supabase(require_server_key=True)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_another")
+    third = supabase_client.get_supabase()
 
     assert third is not first
     assert len(calls) == 2

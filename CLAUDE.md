@@ -1,4 +1,4 @@
-# Sentinel API development
+# BioMap Leyte API (`sentinel-api`) development
 
 ## Run locally
 
@@ -10,7 +10,8 @@ python3 app.py
 ```
 
 The local server listens on `127.0.0.1:5000` by default. Set `PORT` to change the
-port. The health endpoint is `GET /api/health`.
+port. The health endpoint is `GET /api/health` and works without Supabase or
+Gemini credentials configured.
 
 ## Test
 
@@ -18,20 +19,55 @@ port. The health endpoint is `GET /api/health`.
 python3 -m pytest -q
 ```
 
-Tests mock the Supabase client and HTTP transport; they do not need a Supabase
-project or credentials.
+Tests mock external clients and HTTP transports; they do not need a Supabase
+project or credentials. `Settings.from_environment()` does not load `.env`
+automatically so tests stay isolated from local environment files; `.env` is
+loaded only when running `python3 app.py` directly.
 
 ## Environment variables
 
-- `CORS_ALLOWED_ORIGINS`: comma-separated, explicit HTTP(S) origins. It defaults
+All runtime configuration is parsed in `sentinel_api/config.py` (`Settings`).
+`Settings.from_environment()` validates the format of any provided variables
+while allowing unset integration credentials so health-only startup succeeds.
+Adapters validate their required variables at construction time via
+`Settings.require_supabase()`, `require_jwt_verification()`,
+`require_storage()`, `require_gemini()`, and `require_cron()`.
+
+- `CORS_ALLOWED_ORIGINS`: comma-separated, explicit HTTP(S) origins. Defaults
   to an empty allow-list. Wildcards are rejected.
-- `SUPABASE_URL`: project URL used by the Supabase client.
-- `SUPABASE_KEY`: Supabase service-role key used by server-side database calls.
-  Keep it secret; never expose it to browser or Android clients.
+- `SUPABASE_URL`: Supabase project base URL (`http` or `https`, no path).
+- `SUPABASE_SERVICE_ROLE_KEY`: Supabase `service_role` key (`sb_secret_*` or
+  `service_role` JWT) used for all server-side database and storage calls
+  (`SUPABASE_KEY` is accepted only as a deprecated fallback when
+  `SUPABASE_SERVICE_ROLE_KEY` is unset).
+- `SUPABASE_JWKS_URL`: optional explicit HTTP(S) JWKS endpoint for local
+  Supabase JWT verification. When unset, defaults to
+  `{SUPABASE_URL}/auth/v1/.well-known/jwks.json` if `SUPABASE_URL` is set.
+- `SUPABASE_JWT_SECRET`: optional legacy HS256 signing secret fallback for local
+  Supabase JWT verification.
+- `SUPABASE_JWT_AUDIENCE`: optional expected JWT `aud` claim (defaults to
+  `authenticated`).
+- `STORAGE_BUCKET`: private Supabase Storage bucket name for Observation media.
+- `GEMINI_API_KEY`: Gemini API key used for server-side **AI Analysis**.
+- `CRON_SECRET`: shared secret authenticating scheduled **Retention Purge**
+  requests.
 - `PORT`: optional local development port (default `5000`).
 
-Supabase settings are loaded from `.env` for local development and are required
-for database access, including `GET /api/health`.
+## Service-role & secret handling (ADR-0001)
+
+- `sentinel-api` connects to Supabase exclusively with
+  `SUPABASE_SERVICE_ROLE_KEY` via `get_supabase()`. Non-service-role keys
+  (such as `anon` or `sb_publishable_*` keys) are rejected.
+- Because `service_role` bypasses PostgreSQL RLS, `sentinel-api` is the sole
+  enforcement point for local Supabase JWT verification, **Reviewer** and
+  **Administrator** RBAC, **Contributor Consent** gating, and **Public Visitor**
+  privacy projections (**Exact Location** and **AI Analysis** must never be
+  exposed publicly). Every protected route must authenticate and authorize
+  before touching the database.
+- Never expose `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`,
+  `GEMINI_API_KEY`, or `CRON_SECRET` to browser or Android clients, HTTP
+  responses, or logs. Secret fields on `Settings` and adapter configs use
+  `repr=False` to prevent accidental leakage.
 
 ## API rules
 
@@ -40,21 +76,19 @@ for database access, including `GET /api/health`.
   codes and their plain client-facing messages only in
   `sentinel_api/operation_codes.py`.
 - Never return exception text to clients. Unexpected and database exceptions
-  are logged server-side; do not log request bodies, IP addresses, or bearer
-  tokens.
+  are logged server-side; do not log request bodies, IP addresses, bearer
+  tokens, or secret environment variables.
 - Configure browser origins through `CORS_ALLOWED_ORIGINS`; do not use `*`.
-- Session authentication is intentionally fail-closed until a verifier and
-  sign-in contract are specified. A parsed bearer token alone is not a session.
-- Use `get_supabase(require_server_key=True)` for server-side database calls.
-  Client-scoped queries may override the Authorization header with a verified
-  caller token; never expose the service-role key to clients.
+- Session authentication is intentionally fail-closed until the local JWT
+  verifier is configured. A parsed bearer token alone is not a session.
 - The database adapter allows one page of at most 100 rows or one batch of at
   most 100 rows per call. Supabase requests use HTTP/1.1 and share a process-wide
   limit of six concurrent requests. Vercel's function timeout is set to 10
   seconds; keep request work bounded below that limit.
-- Batch writes use the schema's unique `uuid` with PostgREST merge-upsert. The
-  same request can be replayed without inserting duplicate rows. Enforce
-  ownership and workflow rules in database RLS and business logic before adding
-  write routes.
-- The schema source is `../sentinel-specs/development/migration/`; read
+- Batch writes use the schema's unique `uuid` with PostgREST merge-upsert so
+  offline **Draft** sync requests can be replayed without inserting duplicate
+  rows.
+- Use canonical domain terminology from `GLOSSARY.md`. Architectural decisions
+  live in `docs/adr/`. The schema source is
+  `../sentinel-specs/development/migration/`; read
   `../sentinel-specs/analysis/business-logic-v1.1.md` for product behavior.

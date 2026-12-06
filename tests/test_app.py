@@ -2,40 +2,13 @@ from __future__ import annotations
 
 import logging
 
-import pytest
-
+from app import create_app
 from sentinel_api.auth import (
     SessionAuthenticationNotConfigured,
     authenticate_bearer_token,
 )
 from sentinel_api.config import Settings
 from sentinel_api.operation_codes import OperationCode
-import app as app_module
-from app import create_app
-
-
-class FakeHealthQuery:
-    def select(self, columns):
-        assert columns == "id"
-        return self
-
-    def limit(self, count):
-        assert count == 1
-        return self
-
-    def execute(self):
-        return None
-
-
-class FakeSupabase:
-    def table(self, name):
-        assert name == "privacy_notice"
-        return FakeHealthQuery()
-
-
-@pytest.fixture(autouse=True)
-def mock_supabase(monkeypatch):
-    monkeypatch.setattr(app_module, "get_supabase", lambda **_kwargs: FakeSupabase())
 
 
 def make_app():
@@ -46,9 +19,12 @@ def make_app():
     )
 
 
-def test_health_uses_standard_envelope():
-    response = make_app().test_client().get("/api/health")
+def test_health_works_without_external_credentials():
+    settings = Settings.from_environment({})
+    app = create_app(settings)
+    response = app.test_client().get("/api/health")
 
+    assert app.config["SETTINGS"] is settings
     assert response.status_code == 200
     assert response.get_json() == {
         "data": {"status": "ok"},
@@ -57,20 +33,6 @@ def test_health_uses_standard_envelope():
             "message": "Service is healthy.",
         },
     }
-
-
-def test_health_returns_unavailable_when_supabase_query_fails(monkeypatch):
-    def fail_query(**_kwargs):
-        raise RuntimeError("private database detail")
-
-    monkeypatch.setattr(app_module, "get_supabase", fail_query)
-    response = make_app().test_client().get("/api/health")
-
-    assert response.status_code == 503
-    assert response.get_json()["feedback"]["opCode"] == (
-        OperationCode.DATABASE_UNAVAILABLE.value
-    )
-    assert "private database detail" not in response.get_data(as_text=True)
 
 
 def test_allowlisted_origin_receives_cors_headers():
