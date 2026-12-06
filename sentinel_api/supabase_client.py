@@ -1,18 +1,13 @@
 from __future__ import annotations
 
-import base64
-import json
-import os
 import threading
 from functools import lru_cache
-from typing import Any
 
 import httpx
-from dotenv import load_dotenv
 from supabase import Client, create_client
 from supabase.lib.client_options import SyncClientOptions
 
-load_dotenv()
+from sentinel_api.config import Settings
 
 _REQUEST_GATE = threading.BoundedSemaphore(6)
 
@@ -53,23 +48,6 @@ class _GatedRetryTransport(httpx.BaseTransport):
         self._transport.close()
 
 
-def _is_server_key(key: str) -> bool:
-    if key.startswith("sb_publishable_"):
-        return False
-    if key.startswith("sb_secret_"):
-        return True
-
-    parts = key.split(".")
-    if len(parts) != 3:
-        return False
-    try:
-        payload = parts[1] + "=" * (-len(parts[1]) % 4)
-        claims: Any = json.loads(base64.urlsafe_b64decode(payload))
-    except (ValueError, json.JSONDecodeError):
-        return False
-    return isinstance(claims, dict) and claims.get("role") == "service_role"
-
-
 @lru_cache(maxsize=None)
 def _client_for(url: str, key: str) -> Client:
     http_client = httpx.Client(
@@ -85,18 +63,14 @@ def _client_for(url: str, key: str) -> Client:
     )
 
 
-def get_supabase(require_server_key: bool = False) -> Client:
-    url = os.environ.get("SUPABASE_URL", "").strip()
-    key = os.environ.get("SUPABASE_KEY", "").strip()
-    if not url or not key:
-        missing = [
-            name
-            for name, value in (("SUPABASE_URL", url), ("SUPABASE_KEY", key))
-            if not value
-        ]
-        variables = " and ".join(missing)
-        verb = "is" if len(missing) == 1 else "are"
-        raise ValueError(f"{variables} {verb} required")
-    if require_server_key and not _is_server_key(key):
-        raise ValueError("SUPABASE_KEY must be a Supabase service-role key")
-    return _client_for(url.rstrip("/"), key)
+def get_supabase(
+    require_server_key: bool = True,
+    *,
+    settings: Settings | None = None,
+) -> Client:
+    if not require_server_key:
+        raise ValueError(
+            "SUPABASE_SERVICE_ROLE_KEY is required for server-side database access"
+        )
+    supabase_config = (settings or Settings.from_environment()).require_supabase()
+    return _client_for(supabase_config.url, supabase_config.service_role_key)
