@@ -5,10 +5,10 @@ import os
 from dotenv import load_dotenv
 from flask import Flask, request
 
-from sentinel_api.auth import SessionVerifier
 from sentinel_api.config import Settings
 from sentinel_api.envelope import make_envelope
 from sentinel_api.errors import register_error_handlers
+from sentinel_api.jwt_verifier import SessionVerifier
 from sentinel_api.operation_codes import OperationCode
 
 

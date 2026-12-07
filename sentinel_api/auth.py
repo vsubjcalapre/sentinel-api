@@ -11,9 +11,6 @@ from flask import current_app, g, request
 from sentinel_api.config import Settings
 from sentinel_api.database import SupabaseDatabase
 from sentinel_api.jwt_verifier import (
-    DEFAULT_JWKS_CACHE_TTL_SECONDS,
-    DEFAULT_JWKS_TIMEOUT_SECONDS,
-    MAX_JWKS_BYTES,
     Session,
     SessionVerifier,
     SupabaseJwtVerifier,
@@ -162,11 +159,10 @@ def _authenticate_current_request() -> AuthenticatedUser:
         raise InvalidBearerToken
 
     role = _parse_user_role(profile.get("role"))
-    display_name = profile.get("displayName")
     if role is None:
         raise InvalidBearerToken
-    if not isinstance(display_name, str) or not display_name:
-        raise InvalidBearerToken
+    raw_display_name = profile.get("displayName")
+    display_name = raw_display_name if isinstance(raw_display_name, str) else ""
 
     user = AuthenticatedUser(
         account_uuid=session.account_uuid,
@@ -198,20 +194,13 @@ def require_auth(func: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
-def require_role(*roles: UserRole | str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+def require_role(*roles: UserRole) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     if not roles:
-        raise ValueError("require_role requires at least one canonical role")
-    allowed: set[UserRole] = set()
-    invalid: list[str] = []
-    for role in roles:
-        parsed = _parse_user_role(role)
-        if parsed is None:
-            invalid.append(str(role))
-        else:
-            allowed.add(parsed)
+        raise ValueError("require_role requires at least one UserRole")
+    invalid = [role for role in roles if not isinstance(role, UserRole)]
     if invalid:
-        raise ValueError(f"unsupported role(s): {', '.join(invalid)}")
-    allowed_roles = frozenset(allowed)
+        raise ValueError("require_role arguments must be UserRole enum values")
+    allowed_roles = frozenset(roles)
 
     def decorator(func: Callable[_P, _R]) -> Callable[_P, _R]:
         @wraps(func)
@@ -243,11 +232,8 @@ __all__ = [
     "AuthenticatedUser",
     "CANONICAL_ROLES",
     "ConsentRequiredError",
-    "DEFAULT_JWKS_CACHE_TTL_SECONDS",
-    "DEFAULT_JWKS_TIMEOUT_SECONDS",
     "InsufficientRoleError",
     "InvalidBearerToken",
-    "MAX_JWKS_BYTES",
     "MissingBearerToken",
     "Session",
     "SessionAuthenticationNotConfigured",

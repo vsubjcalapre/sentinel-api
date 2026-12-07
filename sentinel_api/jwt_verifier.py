@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_JWKS_TIMEOUT_SECONDS = DEFAULT_DB_TIMEOUT_SECONDS
 DEFAULT_JWKS_CACHE_TTL_SECONDS = 300.0
+DEFAULT_JWKS_MIN_REFRESH_INTERVAL_SECONDS = 30.0
 MAX_JWKS_BYTES = 262_144  # 256 KB cap on JWKS payloads
 _ASYMMETRIC_ALGORITHMS = frozenset({"ES256", "RS256"})
 _SYMMETRIC_ALGORITHM = "HS256"
@@ -60,12 +61,16 @@ class SupabaseJwtVerifier:
         transport: httpx.BaseTransport | None = None,
         timeout: float = DEFAULT_JWKS_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = DEFAULT_JWKS_CACHE_TTL_SECONDS,
+        min_refresh_interval_seconds: float = DEFAULT_JWKS_MIN_REFRESH_INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._timeout = validate_timeout(timeout)
         if cache_ttl_seconds <= 0:
             raise ValueError("cache_ttl_seconds must be positive")
+        if min_refresh_interval_seconds < 0:
+            raise ValueError("min_refresh_interval_seconds must be non-negative")
         self._cache_ttl = float(cache_ttl_seconds)
+        self._min_refresh_interval = float(min_refresh_interval_seconds)
         self._clock = clock
 
         resolved_settings = settings or Settings.from_environment()
@@ -90,6 +95,7 @@ class SupabaseJwtVerifier:
         self._lock = threading.Lock()
         self._cached_keys: dict[str, Any] = {}
         self._cache_expires_at: float = 0.0
+        self._last_refresh_at: float | None = None
 
     def close(self) -> None:
         if self._client is not None:
@@ -168,19 +174,27 @@ class SupabaseJwtVerifier:
         if not isinstance(kid, str) or not kid:
             return None
 
-        now = self._clock()
         with self._lock:
-            if now < self._cache_expires_at and kid in self._cached_keys:
+            now = self._clock()
+            cache_valid = now < self._cache_expires_at
+            if cache_valid and kid in self._cached_keys:
                 return self._cached_keys[kid]
 
-        keys = self._refresh_jwks()
-        if keys is None:
-            return None
-        return keys.get(kid)
+            if (
+                self._last_refresh_at is not None
+                and now - self._last_refresh_at < self._min_refresh_interval
+            ):
+                return self._cached_keys.get(kid) if cache_valid else None
 
-    def _refresh_jwks(self) -> dict[str, Any] | None:
+            keys = self._refresh_jwks_locked()
+            if keys is None:
+                return None
+            return keys.get(kid)
+
+    def _refresh_jwks_locked(self) -> dict[str, Any] | None:
         assert self._jwks_url is not None
         assert self._client is not None
+        self._last_refresh_at = self._clock()
         try:
             response = self._client.get(self._jwks_url)
             if not 200 <= response.status_code < 300:
@@ -200,7 +214,6 @@ class SupabaseJwtVerifier:
             if jwk_key.key_id:
                 parsed[jwk_key.key_id] = jwk_key.key
 
-        with self._lock:
-            self._cached_keys = parsed
-            self._cache_expires_at = self._clock() + self._cache_ttl
+        self._cached_keys = parsed
+        self._cache_expires_at = self._clock() + self._cache_ttl
         return parsed
