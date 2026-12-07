@@ -5,17 +5,25 @@ import os
 from dotenv import load_dotenv
 from flask import Flask, request
 
+from sentinel_api.auth import SessionVerifier
 from sentinel_api.config import Settings
 from sentinel_api.envelope import make_envelope
 from sentinel_api.errors import register_error_handlers
 from sentinel_api.operation_codes import OperationCode
 
 
-def create_app(settings: Settings | None = None) -> Flask:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    verifier: SessionVerifier | None = None,
+    db: object | None = None,
+) -> Flask:
     app = Flask(__name__)
     app_settings = settings or Settings.from_environment()
     app.config["SETTINGS"] = app_settings
     app.config["CORS_ALLOWED_ORIGINS"] = app_settings.cors_allowed_origins
+    app.config["SESSION_VERIFIER"] = verifier
+    app.config["DATABASE"] = db
 
     register_error_handlers(app)
 

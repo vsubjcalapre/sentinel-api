@@ -1,0 +1,497 @@
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+from app import create_app
+from sentinel_api.auth import (
+    AuthenticatedUser,
+    InvalidBearerToken,
+    Session,
+    SupabaseJwtVerifier,
+    authenticate_bearer_token,
+    current_user,
+    require_auth,
+    require_current_consent,
+    require_role,
+)
+from sentinel_api.config import Settings
+from sentinel_api.envelope import make_envelope
+from sentinel_api.operation_codes import OperationCode
+
+SUPABASE_URL = "https://sentinel.supabase.co"
+JWKS_URL = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+ISSUER = f"{SUPABASE_URL}/auth/v1"
+
+
+def _make_ec_keypair(kid: str = "ec-key-1") -> tuple[ec.EllipticCurvePrivateKey, dict[str, Any]]:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    jwk_dict = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key()))
+    jwk_dict["kid"] = kid
+    jwk_dict["use"] = "sig"
+    jwk_dict["alg"] = "ES256"
+    return private_key, jwk_dict
+
+
+def _make_rsa_keypair(kid: str = "rsa-key-1") -> tuple[rsa.RSAPrivateKey, dict[str, Any]]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk_dict["kid"] = kid
+    jwk_dict["use"] = "sig"
+    jwk_dict["alg"] = "RS256"
+    return private_key, jwk_dict
+
+
+def _sign_token(
+    key: Any,
+    *,
+    alg: str = "ES256",
+    kid: str | None = "ec-key-1",
+    sub: str | None = "11111111-1111-4111-8111-111111111111",
+    aud: str | None = "authenticated",
+    iss: str | None = ISSUER,
+    exp_offset: int | None = 300,
+) -> str:
+    payload: dict[str, Any] = {}
+    if sub is not None:
+        payload["sub"] = sub
+    if aud is not None:
+        payload["aud"] = aud
+    if iss is not None:
+        payload["iss"] = iss
+    if exp_offset is not None:
+        payload["exp"] = int(time.time()) + exp_offset
+    headers = {"kid": kid} if kid is not None else None
+    return jwt.encode(payload, key, algorithm=alg, headers=headers)
+
+
+def test_jwt_verifier_verifies_es256_via_cached_jwks_and_refreshes_on_unknown_kid():
+    key1, jwk1 = _make_ec_keypair("key-1")
+    key2, jwk2 = _make_ec_keypair("key-2")
+    fetch_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        assert str(request.url) == JWKS_URL
+        keys = [jwk1] if fetch_count == 1 else [jwk1, jwk2]
+        return httpx.Response(200, json={"keys": keys}, request=request)
+
+    verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL),
+        transport=httpx.MockTransport(handler),
+    )
+
+    token1 = _sign_token(key1, alg="ES256", kid="key-1")
+    session1 = authenticate_bearer_token(f"Bearer {token1}", verifier)
+    assert session1 == Session(
+        access_token=token1,
+        account_uuid="11111111-1111-4111-8111-111111111111",
+    )
+    assert fetch_count == 1
+
+    # Second call uses cached JWKS without another HTTP request.
+    assert authenticate_bearer_token(f"Bearer {token1}", verifier) == session1
+    assert fetch_count == 1
+
+    # Unknown kid triggers a single JWKS refresh and succeeds with rotated key.
+    token2 = _sign_token(key2, alg="ES256", kid="key-2")
+    session2 = authenticate_bearer_token(f"Bearer {token2}", verifier)
+    assert session2.account_uuid == "11111111-1111-4111-8111-111111111111"
+    assert fetch_count == 2
+
+    # Still-unknown kid fails closed without looping.
+    key3, _ = _make_ec_keypair("key-3")
+    token3 = _sign_token(key3, alg="ES256", kid="key-3")
+    with pytest.raises(InvalidBearerToken):
+        authenticate_bearer_token(f"Bearer {token3}", verifier)
+    assert fetch_count == 3
+
+
+def test_jwt_verifier_supports_rs256_and_hs256_when_secret_configured():
+    rsa_key, rsa_jwk = _make_rsa_keypair("rsa-1")
+    secret = "super-secret-hs256-key-32-bytes!!"
+
+    verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL, supabase_jwt_secret=secret),
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"keys": [rsa_jwk]}, request=req)
+        ),
+    )
+
+    rsa_token = _sign_token(rsa_key, alg="RS256", kid="rsa-1")
+    assert authenticate_bearer_token(f"Bearer {rsa_token}", verifier).account_uuid == (
+        "11111111-1111-4111-8111-111111111111"
+    )
+
+    hs_token = _sign_token(secret, alg="HS256", kid=None)
+    assert authenticate_bearer_token(f"Bearer {hs_token}", verifier).account_uuid == (
+        "11111111-1111-4111-8111-111111111111"
+    )
+
+    # Without SUPABASE_JWT_SECRET, HS256 must be rejected.
+    jwks_only_verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL),
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"keys": [rsa_jwk]}, request=req)
+        ),
+    )
+    with pytest.raises(InvalidBearerToken):
+        authenticate_bearer_token(f"Bearer {hs_token}", jwks_only_verifier)
+
+
+def test_jwt_verifier_rejects_expired_wrong_claims_unsupported_algs_and_jwks_failures():
+    ec_key, ec_jwk = _make_ec_keypair("ec-1")
+    secret = "super-secret-hs256-key-32-bytes!!"
+
+    verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL, supabase_jwt_secret=secret),
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"keys": [ec_jwk]}, request=req)
+        ),
+    )
+
+    bad_tokens = [
+        "not-a-jwt",
+        _sign_token(ec_key, alg="ES256", kid="ec-1", exp_offset=-60),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", exp_offset=None),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", aud="wrong-aud"),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", aud=None),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", iss="https://evil.example/auth/v1"),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", iss=None),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", sub=None),
+        _sign_token(ec_key, alg="ES256", kid="ec-1", sub="   "),
+        _sign_token(ec_key, alg="ES256", kid=None),
+        _sign_token("super-secret-hs384-key-that-is-at-least-48-bytes-long!!", alg="HS384", kid=None),
+        jwt.encode(
+            {"sub": "11111111-1111-4111-8111-111111111111", "aud": "authenticated", "iss": ISSUER, "exp": int(time.time()) + 300},
+            "",
+            algorithm="none",
+        ),
+    ]
+    for token in bad_tokens:
+        with pytest.raises(InvalidBearerToken):
+            authenticate_bearer_token(f"Bearer {token}", verifier)
+
+    # Explicit SUPABASE_JWKS_URL without SUPABASE_URL verifies valid tokens and still requires non-empty iss.
+    jwks_url_only = SupabaseJwtVerifier(
+        settings=Settings(supabase_jwks_url=JWKS_URL),
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"keys": [ec_jwk]}, request=req)
+        ),
+    )
+    valid_token = _sign_token(ec_key, alg="ES256", kid="ec-1")
+    assert authenticate_bearer_token(f"Bearer {valid_token}", jwks_url_only).account_uuid == (
+        "11111111-1111-4111-8111-111111111111"
+    )
+    with pytest.raises(InvalidBearerToken):
+        authenticate_bearer_token(
+            f"Bearer {_sign_token(ec_key, alg='ES256', kid='ec-1', iss=None)}",
+            jwks_url_only,
+        )
+
+    # Failing JWKS endpoint fails closed without leaking upstream error details.
+    failing_verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL),
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(500, json={"error": "upstream secret detail"}, request=req)
+        ),
+    )
+    with pytest.raises(InvalidBearerToken) as err:
+        authenticate_bearer_token(f"Bearer {valid_token}", failing_verifier)
+    assert "upstream secret detail" not in str(err.value)
+
+
+def test_jwt_verifier_refreshes_jwks_after_cache_ttl_expires():
+    ec_key, ec_jwk = _make_ec_keypair("ec-1")
+    now = 100.0
+    fetch_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        return httpx.Response(200, json={"keys": [ec_jwk]}, request=request)
+
+    verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL),
+        transport=httpx.MockTransport(handler),
+        cache_ttl_seconds=60.0,
+        clock=lambda: now,
+    )
+    token = _sign_token(ec_key, alg="ES256", kid="ec-1")
+
+    authenticate_bearer_token(f"Bearer {token}", verifier)
+    assert fetch_count == 1
+
+    now = 159.0
+    authenticate_bearer_token(f"Bearer {token}", verifier)
+    assert fetch_count == 1
+
+    now = 161.0
+    authenticate_bearer_token(f"Bearer {token}", verifier)
+    assert fetch_count == 2
+
+
+class _FakeDatabase:
+    def __init__(
+        self,
+        *,
+        profiles: dict[str, dict[str, Any]],
+        current_notice_uuid: str | None = "notice-v1",
+    ) -> None:
+        self._profiles = profiles
+        self._current_notice_uuid = current_notice_uuid
+        self.profile_lookups = 0
+        self.notice_lookups = 0
+
+    def get_by_uuid(self, table: str, row_uuid: str, *, columns=None):
+        assert table == "profile"
+        self.profile_lookups += 1
+        return self._profiles.get(row_uuid)
+
+    def current_privacy_notice_uuid(self) -> str | None:
+        self.notice_lookups += 1
+        return self._current_notice_uuid
+
+
+def _make_guard_app(
+    *,
+    profiles: dict[str, dict[str, Any]],
+    current_notice_uuid: str | None = "notice-v1",
+    configured: bool = True,
+):
+    secret = "super-secret-hs256-key-32-bytes!!"
+    settings = (
+        Settings(supabase_url=SUPABASE_URL, supabase_jwt_secret=secret)
+        if configured
+        else Settings()
+    )
+    fake_db = _FakeDatabase(profiles=profiles, current_notice_uuid=current_notice_uuid)
+    app = create_app(settings, db=fake_db)
+
+    @app.get("/test/me")
+    @require_auth
+    def me():
+        user = current_user()
+        assert isinstance(user, AuthenticatedUser)
+        return make_envelope(
+            {"accountUuid": user.account_uuid, "role": user.role},
+            OperationCode.HEALTH_OK,
+        )
+
+    @app.post("/test/observations")
+    @require_auth
+    @require_current_consent
+    def create_observation():
+        user = current_user()
+        return make_envelope({"createdBy": user.account_uuid}, OperationCode.HEALTH_OK)
+
+    @app.post("/test/review")
+    @require_role("reviewer", "administrator")
+    def review_action():
+        return make_envelope({"role": current_user().role}, OperationCode.HEALTH_OK)
+
+    @app.get("/test/reports")
+    @require_role("administrator")
+    def administrator_reports():
+        return make_envelope({"role": current_user().role}, OperationCode.HEALTH_OK)
+
+    return app, fake_db, secret
+
+
+def test_require_auth_enforces_token_and_profile_existence_and_archived_status():
+    acct = "11111111-1111-4111-8111-111111111111"
+    archived_acct = "22222222-2222-4222-8222-222222222222"
+    erased_acct = "33333333-3333-4333-8333-333333333333"
+    app, fake_db, secret = _make_guard_app(
+        profiles={
+            acct: {
+                "uuid": acct,
+                "displayName": "Ana",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": "notice-v1",
+                "consentGivenAt": "2026-12-01T00:00:00Z",
+                "licenseAcceptedAt": "2026-12-01T00:00:00Z",
+                "archivedAt": None,
+            },
+            archived_acct: {
+                "uuid": archived_acct,
+                "displayName": "Archived",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": None,
+                "consentGivenAt": None,
+                "licenseAcceptedAt": None,
+                "archivedAt": "2026-12-02T00:00:00Z",
+            },
+        }
+    )
+    client = app.test_client()
+
+    # Missing token -> 401 AUTH_REQUIRED
+    res_missing = client.get("/test/me")
+    assert res_missing.status_code == 401
+    assert res_missing.get_json()["feedback"]["opCode"] == OperationCode.AUTH_REQUIRED.value
+
+    # Invalid token -> 401 AUTH_REQUIRED
+    res_bad = client.get("/test/me", headers={"Authorization": "Bearer invalid.jwt.token"})
+    assert res_bad.status_code == 401
+    assert res_bad.get_json()["feedback"]["opCode"] == OperationCode.AUTH_REQUIRED.value
+
+    # Valid token, active profile -> 200 (1 profile query, 0 notice queries)
+    valid_token = _sign_token(secret, alg="HS256", kid=None, sub=acct)
+    res_ok = client.get("/test/me", headers={"Authorization": f"Bearer {valid_token}"})
+    assert res_ok.status_code == 200
+    assert res_ok.get_json()["data"] == {"accountUuid": acct, "role": "contributor"}
+    assert fake_db.profile_lookups == 1
+    assert fake_db.notice_lookups == 0
+
+    # Valid token, missing profile (post-Erasure) -> 401 AUTH_REQUIRED
+    erased_token = _sign_token(secret, alg="HS256", kid=None, sub=erased_acct)
+    res_erased = client.get("/test/me", headers={"Authorization": f"Bearer {erased_token}"})
+    assert res_erased.status_code == 401
+    assert res_erased.get_json()["feedback"]["opCode"] == OperationCode.AUTH_REQUIRED.value
+
+    # Valid token, archived profile -> 401 AUTH_REQUIRED
+    archived_token = _sign_token(secret, alg="HS256", kid=None, sub=archived_acct)
+    res_archived = client.get("/test/me", headers={"Authorization": f"Bearer {archived_token}"})
+    assert res_archived.status_code == 401
+    assert res_archived.get_json()["feedback"]["opCode"] == OperationCode.AUTH_REQUIRED.value
+
+    # Unconfigured auth fails closed with 503 AUTH_NOT_CONFIGURED
+    unconfigured_app, _, _ = _make_guard_app(profiles={}, configured=False)
+    res_unconf = unconfigured_app.test_client().get(
+        "/test/me", headers={"Authorization": f"Bearer {valid_token}"}
+    )
+    assert res_unconf.status_code == 503
+    assert res_unconf.get_json()["feedback"]["opCode"] == OperationCode.AUTH_NOT_CONFIGURED.value
+
+
+def test_require_role_enforces_explicit_canonical_roles():
+    contrib = "11111111-1111-4111-8111-111111111111"
+    reviewer = "22222222-2222-4222-8222-222222222222"
+    administrator = "33333333-3333-4333-8333-333333333333"
+    app, _, secret = _make_guard_app(
+        profiles={
+            contrib: {"uuid": contrib, "displayName": "C", "role": "contributor", "publicAttributionEnabled": True, "archivedAt": None},
+            reviewer: {"uuid": reviewer, "displayName": "R", "role": "reviewer", "publicAttributionEnabled": True, "archivedAt": None},
+            administrator: {"uuid": administrator, "displayName": "A", "role": "administrator", "publicAttributionEnabled": True, "archivedAt": None},
+        }
+    )
+    client = app.test_client()
+
+    contrib_tok = _sign_token(secret, alg="HS256", kid=None, sub=contrib)
+    reviewer_tok = _sign_token(secret, alg="HS256", kid=None, sub=reviewer)
+    administrator_tok = _sign_token(secret, alg="HS256", kid=None, sub=administrator)
+
+    assert client.post("/test/review", headers={"Authorization": f"Bearer {contrib_tok}"}).status_code == 403
+    assert client.post("/test/review", headers={"Authorization": f"Bearer {contrib_tok}"}).get_json()["feedback"]["opCode"] == OperationCode.FORBIDDEN.value
+    assert client.post("/test/review", headers={"Authorization": f"Bearer {reviewer_tok}"}).status_code == 200
+    assert client.post("/test/review", headers={"Authorization": f"Bearer {administrator_tok}"}).status_code == 200
+
+    assert client.get("/test/reports", headers={"Authorization": f"Bearer {reviewer_tok}"}).status_code == 403
+    assert client.get("/test/reports", headers={"Authorization": f"Bearer {administrator_tok}"}).status_code == 200
+
+    with pytest.raises(ValueError):
+        require_role()
+    with pytest.raises(ValueError):
+        require_role("admin")  # non-canonical DB enum must be rejected
+
+
+def test_require_current_consent_gates_writes_and_avoids_duplicate_profile_lookup():
+    consented = "11111111-1111-4111-8111-111111111111"
+    stale = "22222222-2222-4222-8222-222222222222"
+    no_consent = "33333333-3333-4333-8333-333333333333"
+    partial_consent = "44444444-4444-4444-8444-444444444444"
+    app, fake_db, secret = _make_guard_app(
+        profiles={
+            consented: {
+                "uuid": consented,
+                "displayName": "Ana",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": "notice-v2",
+                "consentGivenAt": "2026-12-01T00:00:00Z",
+                "licenseAcceptedAt": "2026-12-01T00:00:00Z",
+                "archivedAt": None,
+            },
+            stale: {
+                "uuid": stale,
+                "displayName": "Ben",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": "notice-v1",
+                "consentGivenAt": "2026-11-01T00:00:00Z",
+                "licenseAcceptedAt": "2026-11-01T00:00:00Z",
+                "archivedAt": None,
+            },
+            no_consent: {
+                "uuid": no_consent,
+                "displayName": "Cal",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": None,
+                "consentGivenAt": None,
+                "licenseAcceptedAt": None,
+                "archivedAt": None,
+            },
+            partial_consent: {
+                "uuid": partial_consent,
+                "displayName": "Dan",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": "notice-v2",
+                "consentGivenAt": "2026-12-01T00:00:00Z",
+                "licenseAcceptedAt": None,
+                "archivedAt": None,
+            },
+        },
+        current_notice_uuid="notice-v2",
+    )
+    client = app.test_client()
+
+    consented_tok = _sign_token(secret, alg="HS256", kid=None, sub=consented)
+    stale_tok = _sign_token(secret, alg="HS256", kid=None, sub=stale)
+    no_consent_tok = _sign_token(secret, alg="HS256", kid=None, sub=no_consent)
+    partial_tok = _sign_token(secret, alg="HS256", kid=None, sub=partial_consent)
+
+    res_ok = client.post("/test/observations", headers={"Authorization": f"Bearer {consented_tok}"})
+    assert res_ok.status_code == 200
+    # Stacked @require_auth + @require_current_consent must only fetch profile once!
+    assert fake_db.profile_lookups == 1
+    assert fake_db.notice_lookups == 1
+
+    for blocked_tok in (stale_tok, no_consent_tok, partial_tok):
+        res = client.post("/test/observations", headers={"Authorization": f"Bearer {blocked_tok}"})
+        assert res.status_code == 403
+        assert res.get_json()["feedback"]["opCode"] == OperationCode.CONSENT_REQUIRED.value
+
+    # If no active Privacy Notice exists in DB, consent gate fails closed.
+    no_notice_app, _, secret2 = _make_guard_app(
+        profiles={
+            consented: {
+                "uuid": consented,
+                "displayName": "Ana",
+                "role": "contributor",
+                "publicAttributionEnabled": True,
+                "consentNoticeUuid": "notice-v2",
+                "consentGivenAt": "2026-12-01T00:00:00Z",
+                "licenseAcceptedAt": "2026-12-01T00:00:00Z",
+                "archivedAt": None,
+            }
+        },
+        current_notice_uuid=None,
+    )
+    tok2 = _sign_token(secret2, alg="HS256", kid=None, sub=consented)
+    res_no_notice = no_notice_app.test_client().post(
+        "/test/observations", headers={"Authorization": f"Bearer {tok2}"}
+    )
+    assert res_no_notice.status_code == 403
+    assert res_no_notice.get_json()["feedback"]["opCode"] == OperationCode.CONSENT_REQUIRED.value

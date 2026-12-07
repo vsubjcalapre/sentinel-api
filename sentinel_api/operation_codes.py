@@ -8,6 +8,7 @@ class OperationCode(str, Enum):
     AUTH_NOT_CONFIGURED = "AUTH_NOT_CONFIGURED"
     AUTH_REQUIRED = "AUTH_REQUIRED"
     BAD_REQUEST = "BAD_REQUEST"
+    CONSENT_REQUIRED = "CONSENT_REQUIRED"
     CORS_ORIGIN_DENIED = "CORS_ORIGIN_DENIED"
     CORS_PREFLIGHT_OK = "CORS_PREFLIGHT_OK"
     DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
@@ -26,6 +27,7 @@ OPERATION_MESSAGES = MappingProxyType(
         OperationCode.AUTH_NOT_CONFIGURED: "Session authentication is not configured.",
         OperationCode.AUTH_REQUIRED: "Authentication is required.",
         OperationCode.BAD_REQUEST: "The request is invalid.",
+        OperationCode.CONSENT_REQUIRED: "Current Contributor Consent is required.",
         OperationCode.CORS_ORIGIN_DENIED: "This origin is not allowed.",
         OperationCode.CORS_PREFLIGHT_OK: "Request is allowed.",
         OperationCode.DATABASE_UNAVAILABLE: "The database is temporarily unavailable.",
