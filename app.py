@@ -56,14 +56,11 @@ def create_app(
             )
         return response
 
-    def health():
-        return make_envelope({"status": "ok"}, OperationCode.HEALTH_OK)
-
     v1 = Blueprint("v1", __name__, url_prefix="/v1")
 
     @v1.get("/health")
-    def v1_health():
-        return health()
+    def health():
+        return make_envelope({"status": "ok"}, OperationCode.HEALTH_OK)
 
     @v1.get("/openapi.json")
     def v1_openapi():

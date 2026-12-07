@@ -7,6 +7,20 @@ API_TITLE = "BioMap Leyte API"
 API_VERSION = "1.1.0"
 
 
+def _envelope_schema(data_schema: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["data", "feedback"],
+        "properties": {
+            "data": data_schema,
+            "feedback": {
+                "$ref": "#/components/schemas/Feedback",
+            },
+        },
+    }
+
+
 def build_openapi_spec() -> dict[str, object]:
     """Build the OpenAPI 3.1.0 contract document for registered /v1/* routes."""
     return {
@@ -86,17 +100,7 @@ def build_openapi_spec() -> dict[str, object]:
                         },
                     },
                 },
-                "Envelope": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["data", "feedback"],
-                    "properties": {
-                        "data": {},
-                        "feedback": {
-                            "$ref": "#/components/schemas/Feedback",
-                        },
-                    },
-                },
+                "Envelope": _envelope_schema({}),
                 "HealthData": {
                     "type": "object",
                     "additionalProperties": False,
@@ -108,32 +112,10 @@ def build_openapi_spec() -> dict[str, object]:
                         }
                     },
                 },
-                "HealthResponse": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["data", "feedback"],
-                    "properties": {
-                        "data": {
-                            "$ref": "#/components/schemas/HealthData",
-                        },
-                        "feedback": {
-                            "$ref": "#/components/schemas/Feedback",
-                        },
-                    },
-                },
-                "ErrorResponse": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["data", "feedback"],
-                    "properties": {
-                        "data": {
-                            "type": "null",
-                        },
-                        "feedback": {
-                            "$ref": "#/components/schemas/Feedback",
-                        },
-                    },
-                },
+                "HealthResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/HealthData"}
+                ),
+                "ErrorResponse": _envelope_schema({"type": "null"}),
             },
         },
     }

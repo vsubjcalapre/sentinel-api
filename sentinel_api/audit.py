@@ -69,6 +69,20 @@ def _validate_uuid(value: object, field_name: str) -> str:
     return str(parsed)
 
 
+def _validate_optional_uuid(
+    value: object,
+    field_name: str,
+    *,
+    action: AuditAction,
+    nullable_actions: frozenset[AuditAction],
+) -> str | None:
+    if value is None:
+        if action not in nullable_actions:
+            raise ValueError(f"{field_name} is required for {action.value}")
+        return None
+    return _validate_uuid(value, field_name)
+
+
 def record_audit_event(
     db: AuditDatabase,
     *,
@@ -83,19 +97,18 @@ def record_audit_event(
     if not isinstance(entity_type, AuditEntityType):
         raise TypeError("entity_type must be an AuditEntityType enum member")
 
-    if actor is None:
-        if action not in _SYSTEM_ACTIONS:
-            raise ValueError(f"actor is required for {action.value}")
-        normalized_actor: str | None = None
-    else:
-        normalized_actor = _validate_uuid(actor, "actor")
-
-    if entity_uuid is None:
-        if action not in _ENTITY_OPTIONAL_ACTIONS:
-            raise ValueError(f"entity_uuid is required for {action.value}")
-        normalized_entity_uuid: str | None = None
-    else:
-        normalized_entity_uuid = _validate_uuid(entity_uuid, "entity_uuid")
+    normalized_actor = _validate_optional_uuid(
+        actor,
+        "actor",
+        action=action,
+        nullable_actions=_SYSTEM_ACTIONS,
+    )
+    normalized_entity_uuid = _validate_optional_uuid(
+        entity_uuid,
+        "entity_uuid",
+        action=action,
+        nullable_actions=_ENTITY_OPTIONAL_ACTIONS,
+    )
 
     payload: dict[str, object] = {
         "action": action.value,
