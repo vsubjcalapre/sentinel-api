@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, datetime, timezone
 
 import httpx
 import pytest
@@ -210,7 +211,7 @@ def test_delete_objects_enforces_batch_limit():
         storage.delete_objects(paths)
 
 
-def test_create_signed_read_url_validates_ttl_and_normalizes_url():
+def test_create_signed_read_url_validates_ttl_exif_and_normalizes_url():
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -222,7 +223,11 @@ def test_create_signed_read_url_validates_ttl_and_normalizes_url():
         )
 
     storage = make_storage(handler)
-    url = storage.create_signed_read_url("observations/media-1.jpg", expires_in=120)
+    url = storage.create_signed_read_url(
+        "observations/media-1.jpg",
+        exif_stripped_at="2026-12-07T12:00:00Z",
+        expires_in=120,
+    )
 
     assert (
         url
@@ -231,9 +236,28 @@ def test_create_signed_read_url_validates_ttl_and_normalizes_url():
     assert seen[0].method == "POST"
     assert json.loads(seen[0].content.decode()) == {"expiresIn": 120}
 
+    url_from_dt = storage.create_signed_read_url(
+        "observations/media-1.jpg",
+        exif_stripped_at=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+    )
+    assert url_from_dt.startswith("https://sentinel.supabase.co/storage/v1/")
+    assert len(seen) == 2
+
+    for unstripped in (None, "", "   ", date(2026, 12, 7)):
+        with pytest.raises(ValueError, match="exif_stripped_at"):
+            storage.create_signed_read_url(
+                "observations/media-1.jpg",
+                exif_stripped_at=unstripped,  # type: ignore[arg-type]
+            )
+    assert len(seen) == 2
+
     for invalid_ttl in (0, -5, MAX_SIGNED_READ_TTL_SECONDS + 1, True):
         with pytest.raises(ValueError, match="expires_in"):
-            storage.create_signed_read_url("observations/media-1.jpg", expires_in=invalid_ttl)
+            storage.create_signed_read_url(
+                "observations/media-1.jpg",
+                exif_stripped_at="2026-12-07T12:00:00Z",
+                expires_in=invalid_ttl,
+            )
 
 
 @pytest.mark.parametrize(

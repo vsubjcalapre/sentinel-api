@@ -56,8 +56,11 @@ Adapters validate their required variables at construction time via
 ## Service-role & secret handling (ADR-0001)
 
 - `sentinel-api` connects to Supabase exclusively with
-  `SUPABASE_SERVICE_ROLE_KEY` via `get_supabase()`. Non-service-role keys
-  (such as `anon` or `sb_publishable_*` keys) are rejected.
+  `SUPABASE_SERVICE_ROLE_KEY` — via `get_supabase()` for database/RPC calls
+  (`SupabaseDatabase`) and via `SupabaseStorage` over the shared gated HTTP
+  client (`build_gated_http_client()`), both validated through
+  `Settings.require_supabase()`. Non-service-role keys (such as `anon` or
+  `sb_publishable_*` keys) are rejected.
 - Because `service_role` bypasses PostgreSQL RLS, `sentinel-api` is the sole
   enforcement point for local Supabase JWT verification, **Reviewer** and
   **Administrator** RBAC, **Contributor Consent** gating, and **Public Visitor**
@@ -68,6 +71,20 @@ Adapters validate their required variables at construction time via
   `GEMINI_API_KEY`, or `CRON_SECRET` to browser or Android clients, HTTP
   responses, or logs. Secret fields on `Settings` and adapter configs use
   `repr=False` to prevent accidental leakage.
+
+## Photo uploads & EXIF stripping (ADR-0002)
+
+- Photos (up to 10 MB) are uploaded directly by clients to the private Supabase
+  Storage bucket via short-lived signed upload URLs issued by `POST /v1/uploads`
+  (`SupabaseStorage.create_signed_upload_url`), avoiding Vercel's 4.5 MB
+  serverless request body limit.
+- When a photo is finalized or attached to an **Observation**, `sentinel-api`
+  downloads the object, strips EXIF/GPS metadata on the server, overwrites the
+  stored object (`SupabaseStorage.overwrite_object`), and stamps
+  `observation_media.exif_stripped_at`.
+- Never issue signed read URLs (`SupabaseStorage.create_signed_read_url`) for
+  media whose `exif_stripped_at` is `NULL`. Unattached uploads are never
+  readable via signed URLs and are removed by the 24-hour **Retention Purge**.
 
 ## API rules
 

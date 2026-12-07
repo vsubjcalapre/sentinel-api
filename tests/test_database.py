@@ -279,7 +279,7 @@ def test_upsert_batch_rejects_conflicting_client_created_by_and_duplicate_uuids(
         )
 
 
-def test_all_four_database_rpcs_work_and_translate():
+def test_all_five_database_rpcs_work_and_translate():
     seen: list[tuple[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -309,6 +309,12 @@ def test_all_four_database_rpcs_work_and_translate():
                 ],
                 request=request,
             )
+        if request.url.path.endswith("/rpc/erase_contributor"):
+            return httpx.Response(
+                200,
+                json=[{"storage_path": "observations/unapproved-1"}],
+                request=request,
+            )
         raise AssertionError(f"unexpected path {request.url.path}")
 
     db = make_db(handler)
@@ -322,6 +328,7 @@ def test_all_four_database_rpcs_work_and_translate():
         {"dimension": "total", "bucket": "contributors", "observationCount": "9"},
     ]
     assert db.run_retention_purge() == ["observations/media-1", "observations/media-2"]
+    assert db.erase_contributor("acct-1") == ["observations/unapproved-1"]
 
     assert seen == [
         ("/rest/v1/rpc/current_privacy_notice_uuid", {}),
@@ -331,6 +338,7 @@ def test_all_four_database_rpcs_work_and_translate():
             {"p_from": "2026-11-01", "p_to": "2026-11-30"},
         ),
         ("/rest/v1/rpc/run_retention_purge", {}),
+        ("/rest/v1/rpc/erase_contributor", {"p_account": "acct-1"}),
     ]
 
 
