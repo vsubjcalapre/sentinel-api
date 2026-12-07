@@ -404,3 +404,72 @@ def test_invalid_is_filter_and_datetime_report_args_raise_value_error():
 
     with pytest.raises(ValueError, match="date_from"):
         db.report_observation_counts(datetime(2026, 11, 1, 12, 0), date(2026, 11, 30))
+
+
+def test_upsert_merges_single_row_on_conflict_columns_without_created_by():
+    seen: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        seen.append((request.method, str(request.url), body))
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "uuid": "ai-1",
+                    "observation_uuid": "obs-1",
+                    "analysis_type": "species_suggestion",
+                    "status": "completed",
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "structured_result": {"disclaimer": "AI-assisted suggestion — not verified", "suggestions": []},
+                    "started_at": "2026-12-07T00:00:00+00:00",
+                    "error_message": None,
+                    "updated_at": "2026-12-07T00:00:01+00:00",
+                }
+            ],
+            request=request,
+        )
+
+    db = make_db(handler)
+    persisted = db.upsert(
+        "ai_analysis",
+        {
+            "observationUuid": "obs-1",
+            "analysisType": "species_suggestion",
+            "status": "completed",
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+            "structuredResult": {"disclaimer": "AI-assisted suggestion — not verified", "suggestions": []},
+            "startedAt": "2026-12-07T00:00:00+00:00",
+            "errorMessage": None,
+        },
+        on_conflict=("observationUuid", "analysisType"),
+    )
+
+    assert persisted["uuid"] == "ai-1"
+    assert persisted["observationUuid"] == "obs-1"
+    assert persisted["analysisType"] == "species_suggestion"
+    assert persisted["status"] == "completed"
+    assert len(seen) == 1
+    method, url, body = seen[0]
+    assert method == "POST"
+    assert "on_conflict=observation_uuid%2Canalysis_type" in url
+    assert body["observation_uuid"] == "obs-1"
+    assert body["analysis_type"] == "species_suggestion"
+    assert "created_by" not in body
+
+
+def test_upsert_validates_inputs_and_wraps_errors():
+    db = make_db(lambda req: httpx.Response(500, json={"message": "db down"}, request=req))
+
+    with pytest.raises(ValueError, match="row"):
+        db.upsert("ai_analysis", {}, on_conflict=("observationUuid", "analysisType"))
+    with pytest.raises(ValueError, match="on_conflict"):
+        db.upsert("ai_analysis", {"observationUuid": "obs-1"}, on_conflict=())
+    with pytest.raises(DatabaseError):
+        db.upsert(
+            "ai_analysis",
+            {"observationUuid": "obs-1", "analysisType": "species_suggestion"},
+            on_conflict=("observationUuid", "analysisType"),
+        )

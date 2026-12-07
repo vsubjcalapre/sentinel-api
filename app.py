@@ -5,6 +5,18 @@ import os
 from dotenv import load_dotenv
 from flask import Blueprint, Flask, jsonify, request
 
+from sentinel_api.ai_analysis import (
+    AiRateLimiter,
+    AiRetryConflictError,
+    AiRetryInvalidStatusError,
+    AiRetryNotFoundError,
+    AiRetryRateLimitedError,
+    DatabaseAiRateLimiter,
+    GeminiSpeciesSuggestionProvider,
+    SpeciesSuggestionProvider,
+    retry_species_suggestion,
+)
+from sentinel_api.auth import current_user, require_auth, require_current_consent
 from sentinel_api.config import Settings
 from sentinel_api.database import SupabaseDatabase
 from sentinel_api.envelope import make_envelope
@@ -30,6 +42,8 @@ def create_app(
     verifier: SessionVerifier | None = None,
     db: object | None = None,
     storage: object | None = None,
+    ai_provider: SpeciesSuggestionProvider | None = None,
+    ai_rate_limiter: AiRateLimiter | None = None,
 ) -> Flask:
     app = Flask(__name__)
     app_settings = settings or Settings.from_environment()
@@ -38,6 +52,8 @@ def create_app(
     app.config["SESSION_VERIFIER"] = verifier
     app.config["DATABASE"] = db
     app.config["STORAGE"] = storage
+    app.config["AI_PROVIDER"] = ai_provider
+    app.config["AI_RATE_LIMITER"] = ai_rate_limiter
 
     def get_database():
         database = app.config.get("DATABASE")
@@ -52,6 +68,20 @@ def create_app(
             storage_client = SupabaseStorage(settings=app_settings)
             app.config["STORAGE"] = storage_client
         return storage_client
+
+    def get_ai_provider() -> SpeciesSuggestionProvider:
+        provider = app.config.get("AI_PROVIDER")
+        if provider is None:
+            provider = GeminiSpeciesSuggestionProvider(settings=app_settings)
+            app.config["AI_PROVIDER"] = provider
+        return provider
+
+    def get_ai_rate_limiter() -> AiRateLimiter:
+        limiter = app.config.get("AI_RATE_LIMITER")
+        if limiter is None:
+            limiter = DatabaseAiRateLimiter()
+            app.config["AI_RATE_LIMITER"] = limiter
+        return limiter
 
     register_error_handlers(app)
 
@@ -127,6 +157,47 @@ def create_app(
         if detail is None:
             return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
         return make_envelope(detail, OperationCode.OBSERVATION_OK)
+
+    @v1.post("/me/observations/<uuid>/ai/retry")
+    @require_auth
+    @require_current_consent
+    def v1_retry_my_observation_ai(uuid: str):
+        user = current_user()
+        storage_client = app.config.get("STORAGE")
+        if storage_client is None:
+            try:
+                storage_client = get_storage()
+            except ValueError:
+                storage_client = None
+        try:
+            analysis = retry_species_suggestion(
+                get_database(),
+                storage_client,
+                observation_uuid=uuid,
+                account_uuid=user.account_uuid,
+                provider=get_ai_provider(),
+                rate_limiter=get_ai_rate_limiter(),
+            )
+        except AiRetryNotFoundError:
+            return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
+        except AiRetryInvalidStatusError:
+            return (
+                jsonify(make_envelope(None, OperationCode.INVALID_STATUS_TRANSITION)),
+                409,
+            )
+        except AiRetryConflictError:
+            return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
+        except AiRetryRateLimitedError as error:
+            response = jsonify(make_envelope(None, OperationCode.RATE_LIMITED))
+            response.headers["Retry-After"] = str(error.retry_after_seconds)
+            return response, 429
+
+        op_code = (
+            OperationCode.AI_ANALYSIS_COMPLETED
+            if analysis["status"] == "completed"
+            else OperationCode.AI_ANALYSIS_UNAVAILABLE
+        )
+        return make_envelope(analysis, op_code)
 
     app.register_blueprint(v1)
     app.add_url_rule("/api/health", endpoint="legacy_health", view_func=health, methods=["GET"])

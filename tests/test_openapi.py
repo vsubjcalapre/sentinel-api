@@ -87,8 +87,16 @@ def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
         "TaxaListResponse",
         "PublicObservationListResponse",
         "PublicObservationDetailResponse",
+        "AiSuggestion",
+        "AiAnalysis",
+        "AiAnalysisResponse",
     ):
         assert schema_name in schemas
+
+    retry_op = document["paths"]["/v1/me/observations/{uuid}/ai/retry"]["post"]
+    assert retry_op["security"] == [{"BearerAuth": []}]
+    assert "429" in retry_op["responses"]
+    assert "errorMessage" not in schemas["AiAnalysis"]["properties"]
 
     for public_schema in ("PublicObservation", "PublicObservationDetail"):
         props = schemas[public_schema]["properties"]
