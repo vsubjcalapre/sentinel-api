@@ -29,9 +29,11 @@ MAX_BATCH_SIZE = 100
 _TABLE_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 
-FilterOperator = Literal["eq", "neq", "in", "is", "gt", "gte", "lt", "lte", "ilike"]
+FilterOperator = Literal[
+    "eq", "neq", "in", "is", "is_not", "gt", "gte", "lt", "lte", "ilike"
+]
 _VALID_OPERATORS: frozenset[str] = frozenset(
-    {"eq", "neq", "in", "is", "gt", "gte", "lt", "lte", "ilike"}
+    {"eq", "neq", "in", "is", "is_not", "gt", "gte", "lt", "lte", "ilike"}
 )
 
 
@@ -83,7 +85,7 @@ class SupabaseDatabase:
         *,
         filters: FiltersInput | None = None,
         columns: Sequence[str] | None = None,
-        order_by: str | None = None,
+        order_by: str | Sequence[tuple[str, bool]] | None = None,
         descending: bool = False,
         offset: int = 0,
         limit: int = 50,
@@ -96,13 +98,13 @@ class SupabaseDatabase:
 
         select_expr = self._build_select(columns)
         normalized_filters = self._normalize_filters(table, filters)
-        order_column = column_to_db(order_by) if order_by is not None else None
+        order_clauses = self._normalize_order(order_by, descending=descending)
 
         try:
             query: Any = self._get_client().table(table).select(select_expr)
             query = self._apply_filters(query, normalized_filters)
-            if order_column is not None:
-                query = query.order(order_column, desc=descending)
+            for order_column, is_desc in order_clauses:
+                query = query.order(order_column, desc=is_desc)
             result = query.range(offset, offset + limit - 1).execute().data
         except Exception as error:
             raise DatabaseError("Supabase request failed") from error
@@ -352,7 +354,7 @@ class SupabaseDatabase:
             if item.operator == "in":
                 if not isinstance(item.value, (list, tuple, set, frozenset)) or not item.value:
                     raise ValueError("'in' filter requires a non-empty sequence")
-            if item.operator == "is":
+            if item.operator in {"is", "is_not"}:
                 if item.value is None:
                     db_value: object = "null"
                 elif item.value is True:
@@ -360,11 +362,23 @@ class SupabaseDatabase:
                 elif item.value is False:
                     db_value = "false"
                 else:
-                    raise ValueError("'is' filter value must be None or bool")
+                    raise ValueError(f"'{item.operator}' filter value must be None or bool")
             else:
                 db_value = filter_value_to_db(table, item.column, item.value)
             normalized.append((db_column, item.operator, db_value))
         return normalized
+
+    @staticmethod
+    def _normalize_order(
+        order_by: str | Sequence[tuple[str, bool]] | None,
+        *,
+        descending: bool,
+    ) -> list[tuple[str, bool]]:
+        if order_by is None:
+            return []
+        if isinstance(order_by, str):
+            return [(column_to_db(order_by), descending)]
+        return [(column_to_db(col), bool(is_desc)) for col, is_desc in order_by]
 
     @staticmethod
     def _apply_filters(
@@ -376,6 +390,8 @@ class SupabaseDatabase:
                 query = query.in_(db_column, list(db_value))  # type: ignore[arg-type]
             elif operator == "is":
                 query = query.is_(db_column, db_value)
+            elif operator == "is_not":
+                query = query.not_.is_(db_column, db_value)
             else:
                 query = getattr(query, operator)(db_column, db_value)
         return query
