@@ -16,6 +16,10 @@ from sentinel_api.operation_codes import OperationCode
 from sentinel_api.storage import StorageError
 
 
+class ValidationError(Exception):
+    """Raised when client query or request parameters fail validation."""
+
+
 def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(MissingBearerToken)
     @app.errorhandler(InvalidBearerToken)
@@ -34,6 +38,10 @@ def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(ConsentRequiredError)
     def handle_consent_required(_error):
         return jsonify(make_envelope(None, OperationCode.CONSENT_REQUIRED)), 403
+
+    @app.errorhandler(ValidationError)
+    def handle_validation_error(_error):
+        return jsonify(make_envelope(None, OperationCode.VALIDATION_ERROR)), 400
 
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):

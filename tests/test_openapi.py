@@ -77,3 +77,21 @@ def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
         "scheme": "bearer",
         "bearerFormat": "JWT",
     }
+
+    for schema_name in (
+        "WildlifeCategory",
+        "TaxonSummary",
+        "PublicLocation",
+        "PublicObservation",
+        "PublicObservationDetail",
+        "TaxaListResponse",
+        "PublicObservationListResponse",
+        "PublicObservationDetailResponse",
+    ):
+        assert schema_name in schemas
+
+    for public_schema in ("PublicObservation", "PublicObservationDetail"):
+        props = schemas[public_schema]["properties"]
+        assert "exactLocation" not in props
+        assert "createdBy" not in props
+        assert "aiAnalysis" not in props

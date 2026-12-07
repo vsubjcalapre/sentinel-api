@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,7 +20,9 @@ MAX_OBJECT_BYTES = 10_485_760  # 10 MB (v1.0.0.sql observation_media.file_size c
 DEFAULT_SIGNED_READ_TTL_SECONDS = 300
 MAX_SIGNED_READ_TTL_SECONDS = 900
 MAX_DELETE_BATCH_SIZE = 100
+MAX_SIGN_BATCH_SIZE = 100
 
+_LOGGER = logging.getLogger(__name__)
 _PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+\Z")
 
 
@@ -174,14 +177,7 @@ class SupabaseStorage:
     ) -> str:
         clean_path = self._validate_path(path)
         self._validate_exif_stripped_at(exif_stripped_at)
-        if (
-            isinstance(expires_in, bool)
-            or not isinstance(expires_in, int)
-            or not 1 <= expires_in <= MAX_SIGNED_READ_TTL_SECONDS
-        ):
-            raise ValueError(
-                f"expires_in must be between 1 and {MAX_SIGNED_READ_TTL_SECONDS} seconds"
-            )
+        self._validate_expires_in(expires_in)
 
         response = self._request(
             "POST",
@@ -194,6 +190,55 @@ class SupabaseStorage:
         if not isinstance(raw_url, str) or not raw_url:
             raise StorageError("Supabase Storage returned an invalid response")
         return self._normalize_signed_url(raw_url)
+
+    def create_signed_read_urls(
+        self,
+        items: Sequence[tuple[str, datetime | str | None]],
+        *,
+        expires_in: int = DEFAULT_SIGNED_READ_TTL_SECONDS,
+    ) -> dict[str, str]:
+        self._validate_expires_in(expires_in)
+        if not items:
+            return {}
+
+        unique_paths: list[str] = []
+        seen_paths: set[str] = set()
+        for path, exif_stripped_at in items:
+            clean_path = self._validate_path(path)
+            self._validate_exif_stripped_at(exif_stripped_at)
+            if clean_path not in seen_paths:
+                seen_paths.add(clean_path)
+                unique_paths.append(clean_path)
+
+        if len(unique_paths) > MAX_SIGN_BATCH_SIZE:
+            raise ValueError(
+                f"sign batch size must not exceed {MAX_SIGN_BATCH_SIZE}"
+            )
+
+        response = self._request(
+            "POST",
+            f"/storage/v1/object/sign/{self._bucket}",
+            json={"expiresIn": expires_in, "paths": unique_paths},
+        )
+        self._raise_for_status(response, allow_not_found=False)
+
+        payload = self._parse_json(response)
+        if not isinstance(payload, list):
+            raise StorageError("Supabase Storage returned an invalid response")
+
+        signed_urls: dict[str, str] = {}
+        for entry in payload:
+            if not isinstance(entry, dict):
+                raise StorageError("Supabase Storage returned an invalid response")
+            entry_path = entry.get("path")
+            if not isinstance(entry_path, str) or not entry_path:
+                raise StorageError("Supabase Storage returned an invalid response")
+            raw_url = entry.get("signedURL") or entry.get("signedUrl")
+            if entry.get("error") or not isinstance(raw_url, str) or not raw_url:
+                _LOGGER.warning("Skipping media item that failed batch read URL signing")
+                continue
+            signed_urls[entry_path] = self._normalize_signed_url(raw_url)
+        return signed_urls
 
     def _request(
         self,
@@ -270,6 +315,17 @@ class SupabaseStorage:
         if not isinstance(payload, dict):
             raise StorageError("Supabase Storage returned an invalid response")
         return payload
+
+    @staticmethod
+    def _validate_expires_in(expires_in: int) -> None:
+        if (
+            isinstance(expires_in, bool)
+            or not isinstance(expires_in, int)
+            or not 1 <= expires_in <= MAX_SIGNED_READ_TTL_SECONDS
+        ):
+            raise ValueError(
+                f"expires_in must be between 1 and {MAX_SIGNED_READ_TTL_SECONDS} seconds"
+            )
 
     @staticmethod
     def _validate_exif_stripped_at(exif_stripped_at: datetime | str | None) -> None:

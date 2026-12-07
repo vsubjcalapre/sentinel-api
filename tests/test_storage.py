@@ -11,6 +11,7 @@ from sentinel_api.storage import (
     DEFAULT_STORAGE_TIMEOUT_SECONDS,
     MAX_DELETE_BATCH_SIZE,
     MAX_OBJECT_BYTES,
+    MAX_SIGN_BATCH_SIZE,
     MAX_SIGNED_READ_TTL_SECONDS,
     SignedUploadUrl,
     StorageError,
@@ -301,3 +302,95 @@ def test_storage_errors_never_leak_upstream_text():
     with pytest.raises(StorageError) as timeout_err:
         make_storage(timeout_handler).download_object("observations/media-1.jpg")
     assert "private socket read timeout" not in str(timeout_err.value)
+
+
+def test_create_signed_read_urls_batches_paths_normalizes_and_omits_item_errors(caplog):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "error": None,
+                    "path": "observations/media-1.jpg",
+                    "signedURL": "/object/sign/observation-media/observations/media-1.jpg?token=t1",
+                },
+                {
+                    "error": "Object not found",
+                    "path": "observations/media-2.jpg",
+                    "signedURL": None,
+                },
+            ],
+            request=request,
+        )
+
+    storage = make_storage(handler)
+
+    assert storage.create_signed_read_urls([]) == {}
+    assert seen == []
+
+    with caplog.at_level("WARNING"):
+        urls = storage.create_signed_read_urls(
+            [
+                ("observations/media-1.jpg", "2026-12-07T12:00:00Z"),
+                ("observations/media-2.jpg", datetime(2026, 12, 7, 12, 5, tzinfo=timezone.utc)),
+                ("observations/media-1.jpg", "2026-12-07T12:00:00Z"),
+            ],
+            expires_in=180,
+        )
+
+    assert urls == {
+        "observations/media-1.jpg": (
+            "https://sentinel.supabase.co/storage/v1/object/sign/"
+            "observation-media/observations/media-1.jpg?token=t1"
+        )
+    }
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert str(seen[0].url) == "https://sentinel.supabase.co/storage/v1/object/sign/observation-media"
+    assert json.loads(seen[0].content.decode()) == {
+        "expiresIn": 180,
+        "paths": ["observations/media-1.jpg", "observations/media-2.jpg"],
+    }
+    assert "Object not found" not in caplog.text
+
+
+def test_create_signed_read_urls_rejects_unstripped_invalid_ttl_oversized_and_5xx():
+    seen: list[httpx.Request] = []
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(503, json={"message": "storage down"}, request=request)
+
+    storage = make_storage(fail_handler)
+
+    with pytest.raises(ValueError, match="exif_stripped_at"):
+        storage.create_signed_read_urls(
+            [
+                ("observations/media-1.jpg", "2026-12-07T12:00:00Z"),
+                ("observations/media-2.jpg", None),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="expires_in"):
+        storage.create_signed_read_urls(
+            [("observations/media-1.jpg", "2026-12-07T12:00:00Z")],
+            expires_in=0,
+        )
+
+    oversized = [
+        (f"observations/media-{i}.jpg", "2026-12-07T12:00:00Z")
+        for i in range(MAX_SIGN_BATCH_SIZE + 1)
+    ]
+    with pytest.raises(ValueError, match="batch"):
+        storage.create_signed_read_urls(oversized)
+
+    assert seen == []
+
+    with pytest.raises(StorageError):
+        storage.create_signed_read_urls(
+            [("observations/media-1.jpg", "2026-12-07T12:00:00Z")]
+        )
+    assert len(seen) == 1
