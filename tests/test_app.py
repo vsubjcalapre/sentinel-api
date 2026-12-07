@@ -8,7 +8,9 @@ from sentinel_api.auth import (
     authenticate_bearer_token,
 )
 from sentinel_api.config import Settings
+from sentinel_api.database import OwnershipConflictError
 from sentinel_api.operation_codes import OperationCode
+from sentinel_api.storage import StorageError
 
 
 def make_app():
@@ -88,6 +90,38 @@ def test_unexpected_error_is_logged_but_not_exposed(caplog):
     assert response.status_code == 500
     assert "private exception detail" not in response.get_data(as_text=True)
     assert "private exception detail" in caplog.text
+
+
+def test_storage_error_returns_503_service_unavailable_without_detail(caplog):
+    app = make_app()
+
+    @app.get("/test/storage-error")
+    def raise_storage_error():
+        raise StorageError("private storage detail")
+
+    with caplog.at_level(logging.ERROR):
+        response = app.test_client().get("/test/storage-error")
+
+    assert response.status_code == 503
+    assert response.get_json()["feedback"]["opCode"] == (
+        OperationCode.SERVICE_UNAVAILABLE.value
+    )
+    assert "private storage detail" not in response.get_data(as_text=True)
+    assert "private storage detail" in caplog.text
+
+
+def test_ownership_conflict_error_returns_403_forbidden():
+    app = make_app()
+
+    @app.get("/test/ownership-conflict")
+    def raise_ownership_conflict():
+        raise OwnershipConflictError("row owned by another account")
+
+    response = app.test_client().get("/test/ownership-conflict")
+
+    assert response.status_code == 403
+    assert response.get_json()["feedback"]["opCode"] == OperationCode.FORBIDDEN.value
+    assert "row owned by another account" not in response.get_data(as_text=True)
 
 
 def test_bearer_session_stub_fails_closed_until_configured():

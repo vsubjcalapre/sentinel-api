@@ -8,9 +8,10 @@ from sentinel_api.auth import (
     MissingBearerToken,
     SessionAuthenticationNotConfigured,
 )
-from sentinel_api.database import DatabaseError
+from sentinel_api.database import DatabaseError, OwnershipConflictError
 from sentinel_api.envelope import make_envelope
 from sentinel_api.operation_codes import OperationCode
+from sentinel_api.storage import StorageError
 
 
 def register_error_handlers(app: Flask) -> None:
@@ -23,6 +24,10 @@ def register_error_handlers(app: Flask) -> None:
     def handle_unconfigured_auth(_error):
         return jsonify(make_envelope(None, OperationCode.AUTH_NOT_CONFIGURED)), 503
 
+    @app.errorhandler(OwnershipConflictError)
+    def handle_ownership_conflict(_error):
+        return jsonify(make_envelope(None, OperationCode.FORBIDDEN)), 403
+
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):
         app.logger.error(
@@ -31,6 +36,15 @@ def register_error_handlers(app: Flask) -> None:
             exc_info=(type(error), error, error.__traceback__),
         )
         return jsonify(make_envelope(None, OperationCode.DATABASE_UNAVAILABLE)), 503
+
+    @app.errorhandler(StorageError)
+    def handle_storage_error(error):
+        app.logger.error(
+            "Supabase Storage API request failed: %s",
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
 
     @app.errorhandler(HTTPException)
     def handle_http_error(error: HTTPException):
