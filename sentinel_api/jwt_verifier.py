@@ -26,7 +26,6 @@ DEFAULT_JWKS_MIN_REFRESH_INTERVAL_SECONDS = 30.0
 MAX_JWKS_BYTES = 262_144  # 256 KB cap on JWKS payloads
 _ASYMMETRIC_ALGORITHMS = frozenset({"ES256", "RS256"})
 _SYMMETRIC_ALGORITHM = "HS256"
-_JWKS_WELL_KNOWN_SUFFIX = "/.well-known/jwks.json"
 
 
 @dataclass(frozen=True)
@@ -36,19 +35,6 @@ class Session:
 
 
 SessionVerifier = Callable[[str], Session | None]
-
-
-def _derive_expected_issuer(
-    supabase_url: str | None,
-    jwks_url: str | None,
-) -> str | None:
-    if supabase_url:
-        return f"{supabase_url.rstrip('/')}/auth/v1"
-    if jwks_url and jwks_url.endswith(_JWKS_WELL_KNOWN_SUFFIX):
-        prefix = jwks_url[: -len(_JWKS_WELL_KNOWN_SUFFIX)].rstrip("/")
-        if prefix:
-            return prefix
-    return None
 
 
 class SupabaseJwtVerifier:
@@ -78,10 +64,7 @@ class SupabaseJwtVerifier:
         self._jwks_url = jwt_config.jwks_url
         self._jwt_secret = jwt_config.jwt_secret
         self._audience = jwt_config.audience
-        self._issuer = _derive_expected_issuer(
-            resolved_settings.supabase_url,
-            self._jwks_url,
-        )
+        self._issuer = jwt_config.issuer
 
         self._client = (
             build_gated_http_client(
@@ -181,10 +164,11 @@ class SupabaseJwtVerifier:
                 return self._cached_keys[kid]
 
             if (
-                self._last_refresh_at is not None
+                cache_valid
+                and self._last_refresh_at is not None
                 and now - self._last_refresh_at < self._min_refresh_interval
             ):
-                return self._cached_keys.get(kid) if cache_valid else None
+                return None
 
             keys = self._refresh_jwks_locked()
             if keys is None:
@@ -194,7 +178,6 @@ class SupabaseJwtVerifier:
     def _refresh_jwks_locked(self) -> dict[str, Any] | None:
         assert self._jwks_url is not None
         assert self._client is not None
-        self._last_refresh_at = self._clock()
         try:
             response = self._client.get(self._jwks_url)
             if not 200 <= response.status_code < 300:
@@ -214,6 +197,8 @@ class SupabaseJwtVerifier:
             if jwk_key.key_id:
                 parsed[jwk_key.key_id] = jwk_key.key
 
+        now = self._clock()
         self._cached_keys = parsed
-        self._cache_expires_at = self._clock() + self._cache_ttl
+        self._last_refresh_at = now
+        self._cache_expires_at = now + self._cache_ttl
         return parsed

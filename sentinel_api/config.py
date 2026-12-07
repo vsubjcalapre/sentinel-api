@@ -146,6 +146,7 @@ class JwtVerificationConfig:
     jwks_url: str | None
     jwt_secret: str | None = field(default=None, repr=False)
     audience: str = DEFAULT_SUPABASE_JWT_AUDIENCE
+    issuer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -215,14 +216,14 @@ class Settings:
             name="SUPABASE_JWKS_URL",
             allow_path=True,
         )
+        base_url = _parse_optional_url(
+            self.supabase_url,
+            name="SUPABASE_URL",
+            allow_path=False,
+        )
         if explicit_jwks:
             jwks_url: str | None = explicit_jwks
         else:
-            base_url = _parse_optional_url(
-                self.supabase_url,
-                name="SUPABASE_URL",
-                allow_path=False,
-            )
             jwks_url = (
                 f"{base_url}/auth/v1/.well-known/jwks.json" if base_url else None
             )
@@ -235,11 +236,18 @@ class Settings:
             raise ValueError(
                 "SUPABASE_JWKS_URL (or SUPABASE_URL) or SUPABASE_JWT_SECRET is required"
             )
+        issuer: str | None = None
+        if base_url:
+            issuer = f"{base_url}/auth/v1"
+        elif jwks_url and jwks_url.endswith("/.well-known/jwks.json"):
+            prefix = jwks_url[: -len("/.well-known/jwks.json")].rstrip("/")
+            issuer = prefix or None
         audience = _parse_jwt_audience(self.supabase_jwt_audience)
         return JwtVerificationConfig(
             jwks_url=jwks_url,
             jwt_secret=jwt_secret,
             audience=audience,
+            issuer=issuer,
         )
 
     def require_storage(self) -> StorageConfig:

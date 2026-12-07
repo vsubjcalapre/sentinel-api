@@ -72,6 +72,7 @@ def test_full_environment_parses_and_builds_adapter_configs():
         jwks_url="https://project.supabase.co/auth/v1/.well-known/jwks.json",
         jwt_secret="legacy-hs256-secret",
         audience="custom-audience",
+        issuer="https://project.supabase.co/auth/v1",
     )
     assert settings.require_storage() == StorageConfig(bucket="observation-media")
     assert settings.require_gemini() == GeminiConfig(api_key="AIza-test-key")
@@ -110,6 +111,7 @@ def test_jwks_url_derives_from_supabase_url_when_not_explicit():
         jwks_url="https://project.supabase.co/auth/v1/.well-known/jwks.json",
         jwt_secret=None,
         audience="authenticated",
+        issuer="https://project.supabase.co/auth/v1",
     )
 
 

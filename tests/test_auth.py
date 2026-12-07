@@ -258,6 +258,38 @@ def test_jwt_verifier_refreshes_jwks_after_cache_ttl_expires():
     assert fetch_count == 2
 
 
+def test_jwt_verifier_retries_immediately_after_cold_start_jwks_failure():
+    ec_key, ec_jwk = _make_ec_keypair("ec-1")
+    now = 100.0
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": "temporary"}, request=request)
+        return httpx.Response(200, json={"keys": [ec_jwk]}, request=request)
+
+    verifier = SupabaseJwtVerifier(
+        settings=Settings(supabase_url=SUPABASE_URL),
+        transport=httpx.MockTransport(handler),
+        min_refresh_interval_seconds=30.0,
+        clock=lambda: now,
+    )
+    token = _sign_token(ec_key, alg="ES256", kid="ec-1")
+
+    # First attempt fails on transient 503.
+    with pytest.raises(InvalidBearerToken):
+        authenticate_bearer_token(f"Bearer {token}", verifier)
+
+    # Next request 1s later retries immediately because cache is still empty.
+    now = 101.0
+    assert authenticate_bearer_token(f"Bearer {token}", verifier).account_uuid == (
+        "11111111-1111-4111-8111-111111111111"
+    )
+    assert attempts == 2
+
+
 class _FakeDatabase:
     def __init__(
         self,

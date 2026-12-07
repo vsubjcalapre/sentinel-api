@@ -27,8 +27,7 @@ class UserRole(str, Enum):
     ADMINISTRATOR = "administrator"
 
 
-CANONICAL_ROLES = frozenset(role.value for role in UserRole)
-assert CANONICAL_ROLES == frozenset(USER_ROLE_API_TO_DB.keys())
+assert frozenset(role.value for role in UserRole) == frozenset(USER_ROLE_API_TO_DB.keys())
 
 
 class MissingBearerToken(Exception):
@@ -230,7 +229,6 @@ def require_current_consent(func: Callable[_P, _R]) -> Callable[_P, _R]:
 
 __all__ = [
     "AuthenticatedUser",
-    "CANONICAL_ROLES",
     "ConsentRequiredError",
     "InsufficientRoleError",
     "InvalidBearerToken",
