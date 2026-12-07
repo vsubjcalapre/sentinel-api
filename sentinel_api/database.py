@@ -39,7 +39,7 @@ class DatabaseError(Exception):
     """Raised when the Supabase Database API cannot complete a request."""
 
 
-class OwnershipConflictError(DatabaseError):
+class OwnershipConflictError(Exception):
     """Raised when an idempotent write targets a row not owned by the caller."""
 
 
@@ -227,7 +227,6 @@ class SupabaseDatabase:
 
         existing_rows = self._validate_row_list(existing_data)
 
-        owned_uuids: set[str] = set()
         for existing_row in existing_rows:
             existing_uuid = existing_row.get("uuid")
             if not isinstance(existing_uuid, str):
@@ -236,58 +235,27 @@ class SupabaseDatabase:
                 raise OwnershipConflictError(
                     "one or more rows are owned by another account"
                 )
-            owned_uuids.add(existing_uuid)
 
-        new_rows = [
-            unique_rows[row_uuid]
-            for row_uuid in ordered_uuids
-            if row_uuid not in owned_uuids
-        ]
-        owned_rows = [
-            unique_rows[row_uuid]
-            for row_uuid in ordered_uuids
-            if row_uuid in owned_uuids
-        ]
+        try:
+            upserted = (
+                client.table(table)
+                .upsert(
+                    [unique_rows[row_uuid] for row_uuid in ordered_uuids],
+                    on_conflict="uuid",
+                    ignore_duplicates=False,
+                )
+                .execute()
+                .data
+            )
+        except Exception as error:
+            raise DatabaseError("Supabase request failed") from error
 
         persisted_by_uuid: dict[str, dict[str, object]] = {}
-
-        if new_rows:
-            try:
-                inserted = client.table(table).insert(new_rows).execute().data
-            except Exception as error:
-                raise DatabaseError("Supabase request failed") from error
-            for translated in self._translate_rows(table, inserted):
-                row_uuid = translated.get("uuid")
-                if not isinstance(row_uuid, str):
-                    raise DatabaseError("Supabase returned an invalid response")
-                persisted_by_uuid[row_uuid] = translated
-
-        for db_row in owned_rows:
-            row_uuid = str(db_row["uuid"])
-            update_payload = {
-                key: value
-                for key, value in db_row.items()
-                if key not in {"uuid", "created_by"}
-            }
-            if not update_payload:
-                update_payload = {"created_by": account_uuid}
-            try:
-                updated = (
-                    client.table(table)
-                    .update(update_payload)
-                    .eq("uuid", row_uuid)
-                    .eq("created_by", account_uuid)
-                    .execute()
-                    .data
-                )
-            except Exception as error:
-                raise DatabaseError("Supabase request failed") from error
-            translated_updates = self._translate_rows(table, updated)
-            if len(translated_updates) != 1:
-                raise OwnershipConflictError(
-                    "row ownership changed during update"
-                )
-            persisted_by_uuid[row_uuid] = translated_updates[0]
+        for translated in self._translate_rows(table, upserted):
+            row_uuid = translated.get("uuid")
+            if not isinstance(row_uuid, str):
+                raise DatabaseError("Supabase returned an invalid response")
+            persisted_by_uuid[row_uuid] = translated
 
         if len(persisted_by_uuid) != len(ordered_uuids):
             raise DatabaseError("Supabase returned an invalid response")

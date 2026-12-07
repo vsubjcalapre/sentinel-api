@@ -153,12 +153,12 @@ def test_update_requires_non_empty_values_and_filters():
         db.update("observation", {"status": "claimed"}, filters={})
 
 
-def test_upsert_batch_inserts_new_and_updates_owned_with_server_stamped_created_by():
-    seen: list[tuple[str, str, object]] = []
+def test_upsert_batch_prechecks_ownership_and_uses_single_postgrest_merge_upsert():
+    seen: list[tuple[str, str, dict[str, str], object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode()) if request.content else None
-        seen.append((request.method, str(request.url), body))
+        seen.append((request.method, str(request.url), dict(request.headers), body))
         if request.method == "GET":
             return httpx.Response(
                 200,
@@ -174,20 +174,13 @@ def test_upsert_batch_inserts_new_and_updates_owned_with_server_stamped_created_
                         "status": "submitted",
                         "wildlife_category": "bird",
                         "created_by": "acct-1",
-                    }
-                ],
-                request=request,
-            )
-        if request.method == "PATCH":
-            return httpx.Response(
-                200,
-                json=[
+                    },
                     {
                         "uuid": "obs-existing",
                         "status": "submitted",
                         "wildlife_category": "insect",
                         "created_by": "acct-1",
-                    }
+                    },
                 ],
                 request=request,
             )
@@ -218,19 +211,27 @@ def test_upsert_batch_inserts_new_and_updates_owned_with_server_stamped_created_
             "createdBy": "acct-1",
         },
     ]
-    assert seen[0][0] == "GET"
-    assert seen[1][0] == "POST"
-    assert seen[1][2] == [
+    assert [entry[0] for entry in seen] == ["GET", "POST"]
+    assert "on_conflict=uuid" in seen[1][1]
+    assert "resolution=merge-duplicates" in seen[1][2].get("prefer", "")
+    assert seen[1][3] == [
+        {
+            "uuid": "obs-existing",
+            "status": "submitted",
+            "wildlife_category": "insect",
+            "created_by": "acct-1",
+        },
         {
             "uuid": "obs-new",
             "status": "submitted",
             "wildlife_category": "bird",
             "created_by": "acct-1",
-        }
+        },
     ]
-    assert seen[2][0] == "PATCH"
-    assert "uuid=eq.obs-existing" in seen[2][1]
-    assert "created_by=eq.acct-1" in seen[2][1]
+
+
+def test_ownership_conflict_error_is_not_a_database_error():
+    assert not issubclass(OwnershipConflictError, DatabaseError)
 
 
 @pytest.mark.parametrize("existing_owner", ["other-account", None])

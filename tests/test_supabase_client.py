@@ -192,7 +192,7 @@ def test_get_supabase_accepts_injectable_transport_without_caching(monkeypatch):
     assert seen[0].headers["authorization"] == "Bearer sb_secret_test"
 
 
-@pytest.mark.parametrize("timeout", [0.0, -1.0, 10.0])
+@pytest.mark.parametrize("timeout", [0.0, -1.0, 8.5, 10.0])
 def test_get_supabase_rejects_out_of_bounds_timeout(monkeypatch, timeout):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co")
@@ -200,3 +200,59 @@ def test_get_supabase_rejects_out_of_bounds_timeout(monkeypatch, timeout):
 
     with pytest.raises(ValueError, match="timeout"):
         supabase_client.get_supabase(timeout=timeout)
+
+
+def test_transport_does_not_retry_when_total_deadline_is_exhausted():
+    calls = []
+    now = [100.0]
+
+    class SlowFailingRead:
+        def handle_request(self, request):
+            calls.append(request)
+            now[0] += 3.5  # exceeds the 3.0s total deadline on first attempt
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        def close(self):
+            pass
+
+    transport = supabase_client._GatedRetryTransport(
+        SlowFailingRead(),
+        timeout=3.0,
+        clock=lambda: now[0],
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        transport.handle_request(httpx.Request("GET", "https://example.test"))
+
+    assert len(calls) == 1
+    transport.close()
+
+
+def test_transport_clamps_retry_timeout_to_remaining_deadline():
+    seen_timeouts = []
+    now = [100.0]
+
+    class SlowFirstThenSuccess:
+        def handle_request(self, request):
+            seen_timeouts.append(request.extensions.get("timeout"))
+            if len(seen_timeouts) == 1:
+                now[0] += 1.25
+                raise httpx.ConnectError("dropped", request=request)
+            return httpx.Response(200, content=b"ok", request=request)
+
+        def close(self):
+            pass
+
+    transport = supabase_client._GatedRetryTransport(
+        SlowFirstThenSuccess(),
+        timeout=3.0,
+        clock=lambda: now[0],
+    )
+
+    response = transport.handle_request(httpx.Request("GET", "https://example.test"))
+
+    assert response.read() == b"ok"
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0]["read"] == pytest.approx(3.0)
+    assert seen_timeouts[1]["read"] == pytest.approx(1.75)
+    transport.close()

@@ -8,7 +8,7 @@ from sentinel_api.auth import (
     MissingBearerToken,
     SessionAuthenticationNotConfigured,
 )
-from sentinel_api.database import DatabaseError
+from sentinel_api.database import DatabaseError, OwnershipConflictError
 from sentinel_api.envelope import make_envelope
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.storage import StorageError
@@ -23,6 +23,10 @@ def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(SessionAuthenticationNotConfigured)
     def handle_unconfigured_auth(_error):
         return jsonify(make_envelope(None, OperationCode.AUTH_NOT_CONFIGURED)), 503
+
+    @app.errorhandler(OwnershipConflictError)
+    def handle_ownership_conflict(_error):
+        return jsonify(make_envelope(None, OperationCode.FORBIDDEN)), 403
 
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):

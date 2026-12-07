@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 import threading
+import time
+from collections.abc import Callable
 from functools import lru_cache
 
 import httpx
@@ -11,7 +13,7 @@ from supabase.lib.client_options import SyncClientOptions
 from sentinel_api.config import Settings
 
 DEFAULT_DB_TIMEOUT_SECONDS = 3.0
-MAX_TIMEOUT_SECONDS = 9.0
+MAX_TIMEOUT_SECONDS = 8.0
 
 _REQUEST_GATE = threading.BoundedSemaphore(6)
 
@@ -38,15 +40,29 @@ class _GatedRetryTransport(httpx.BaseTransport):
         transport: httpx.BaseTransport | None = None,
         *,
         max_response_bytes: int | None = None,
+        timeout: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._transport = transport or httpx.HTTPTransport()
         self._max_response_bytes = max_response_bytes
+        self._timeout = validate_timeout(timeout) if timeout is not None else None
+        self._clock = clock
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         with _REQUEST_GATE:
+            deadline = (
+                self._clock() + self._timeout if self._timeout is not None else None
+            )
             is_read = request.method.upper() in {"GET", "HEAD"}
             attempts = 2 if is_read else 1
             for attempt in range(attempts):
+                if deadline is not None:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        raise httpx.ReadTimeout(
+                            "request deadline exceeded", request=request
+                        )
+                    request.extensions["timeout"] = httpx.Timeout(remaining).as_dict()
                 try:
                     response = self._transport.handle_request(request)
                     try:
@@ -84,6 +100,8 @@ class _GatedRetryTransport(httpx.BaseTransport):
                 except httpx.TransportError:
                     if attempt + 1 == attempts:
                         raise
+                    if deadline is not None and (deadline - self._clock()) <= 0:
+                        raise
         raise RuntimeError("unreachable transport retry state")
 
     def close(self) -> None:
@@ -104,6 +122,7 @@ def build_gated_http_client(
         transport=_GatedRetryTransport(
             transport,
             max_response_bytes=max_response_bytes,
+            timeout=validated_timeout,
         ),
     )
 
