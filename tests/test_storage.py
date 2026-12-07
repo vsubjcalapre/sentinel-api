@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from sentinel_api.config import Settings
+from sentinel_api.storage import (
+    DEFAULT_STORAGE_TIMEOUT_SECONDS,
+    MAX_DELETE_BATCH_SIZE,
+    MAX_OBJECT_BYTES,
+    MAX_SIGNED_READ_TTL_SECONDS,
+    SignedUploadUrl,
+    StorageError,
+    StorageObject,
+    StorageObjectNotFoundError,
+    SupabaseStorage,
+)
+
+TEST_SETTINGS = Settings(
+    supabase_url="https://sentinel.supabase.co",
+    supabase_service_role_key="sb_secret_test",
+    storage_bucket="observation-media",
+)
+
+
+def make_storage(handler, *, timeout: float = DEFAULT_STORAGE_TIMEOUT_SECONDS) -> SupabaseStorage:
+    return SupabaseStorage(
+        settings=TEST_SETTINGS,
+        transport=httpx.MockTransport(handler),
+        timeout=timeout,
+    )
+
+
+def test_create_signed_upload_url_normalizes_relative_url_and_sends_service_role():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "url": "/object/upload/sign/observation-media/observations/media-1.jpg?token=tok123",
+                "token": "tok123",
+            },
+            request=request,
+        )
+
+    storage = make_storage(handler)
+    result = storage.create_signed_upload_url("observations/media-1.jpg")
+
+    assert result == SignedUploadUrl(
+        signed_url="https://sentinel.supabase.co/storage/v1/object/upload/sign/observation-media/observations/media-1.jpg?token=tok123",
+        token="tok123",
+        path="observations/media-1.jpg",
+    )
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert (
+        str(seen[0].url)
+        == "https://sentinel.supabase.co/storage/v1/object/upload/sign/observation-media/observations/media-1.jpg"
+    )
+    assert seen[0].headers["authorization"] == "Bearer sb_secret_test"
+    assert seen[0].headers["apikey"] == "sb_secret_test"
+
+
+def test_download_object_returns_bytes_and_content_type():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert (
+            str(request.url)
+            == "https://sentinel.supabase.co/storage/v1/object/observation-media/observations/media-1.jpg"
+        )
+        return httpx.Response(
+            200,
+            content=b"\xff\xd8\xff\xe0jpegdata",
+            headers={"content-type": "image/jpeg"},
+            request=request,
+        )
+
+    obj = make_storage(handler).download_object("observations/media-1.jpg")
+
+    assert obj == StorageObject(content=b"\xff\xd8\xff\xe0jpegdata", content_type="image/jpeg")
+
+
+def test_download_object_raises_not_found_and_enforces_10mb_cap():
+    not_found_storage = make_storage(
+        lambda req: httpx.Response(404, json={"message": "Object not found"}, request=req)
+    )
+    with pytest.raises(StorageObjectNotFoundError) as err:
+        not_found_storage.download_object("observations/missing.jpg")
+    assert "Object not found" not in str(err.value)
+
+    oversized_storage = make_storage(
+        lambda req: httpx.Response(
+            200,
+            content=b"x" * (MAX_OBJECT_BYTES + 1),
+            headers={"content-type": "image/jpeg"},
+            request=req,
+        )
+    )
+    with pytest.raises(StorageError, match="size"):
+        oversized_storage.download_object("observations/huge.jpg")
+
+
+def test_overwrite_object_sends_put_with_upsert_header_and_enforces_size():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"Key": "observation-media/observations/media-1.jpg"}, request=request)
+
+    storage = make_storage(handler)
+    storage.overwrite_object(
+        "observations/media-1.jpg",
+        b"stripped-image-bytes",
+        content_type="image/jpeg",
+    )
+
+    assert len(seen) == 1
+    assert seen[0].method == "PUT"
+    assert (
+        str(seen[0].url)
+        == "https://sentinel.supabase.co/storage/v1/object/observation-media/observations/media-1.jpg"
+    )
+    assert seen[0].headers["content-type"] == "image/jpeg"
+    assert seen[0].headers["x-upsert"] == "true"
+    assert seen[0].content == b"stripped-image-bytes"
+
+    with pytest.raises(ValueError, match="size"):
+        storage.overwrite_object(
+            "observations/media-1.jpg",
+            b"x" * (MAX_OBJECT_BYTES + 1),
+            content_type="image/jpeg",
+        )
+    with pytest.raises(ValueError, match="empty"):
+        storage.overwrite_object(
+            "observations/media-1.jpg",
+            b"",
+            content_type="image/jpeg",
+        )
+
+
+def test_delete_objects_batches_prefixes_and_noops_on_empty():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {"name": "observations/media-1.jpg"},
+                {"name": "observations/media-2.jpg"},
+            ],
+            request=request,
+        )
+
+    storage = make_storage(handler)
+
+    assert storage.delete_objects([]) == []
+    assert seen == []
+
+    deleted = storage.delete_objects(
+        ["observations/media-1.jpg", "observations/media-2.jpg"]
+    )
+    assert deleted == ["observations/media-1.jpg", "observations/media-2.jpg"]
+    assert len(seen) == 1
+    assert seen[0].method == "DELETE"
+    assert (
+        str(seen[0].url)
+        == "https://sentinel.supabase.co/storage/v1/object/observation-media"
+    )
+    assert json.loads(seen[0].content.decode()) == {
+        "prefixes": ["observations/media-1.jpg", "observations/media-2.jpg"]
+    }
+
+
+def test_delete_objects_enforces_batch_limit():
+    storage = make_storage(lambda req: httpx.Response(200, json=[], request=req))
+    paths = [f"observations/media-{i}.jpg" for i in range(MAX_DELETE_BATCH_SIZE + 1)]
+    with pytest.raises(ValueError, match="batch"):
+        storage.delete_objects(paths)
+
+
+def test_create_signed_read_url_validates_ttl_and_normalizes_url():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={"signedURL": "/object/sign/observation-media/observations/media-1.jpg?token=abc"},
+            request=request,
+        )
+
+    storage = make_storage(handler)
+    url = storage.create_signed_read_url("observations/media-1.jpg", expires_in=120)
+
+    assert (
+        url
+        == "https://sentinel.supabase.co/storage/v1/object/sign/observation-media/observations/media-1.jpg?token=abc"
+    )
+    assert seen[0].method == "POST"
+    assert json.loads(seen[0].content.decode()) == {"expiresIn": 120}
+
+    for invalid_ttl in (0, -5, MAX_SIGNED_READ_TTL_SECONDS + 1, True):
+        with pytest.raises(ValueError, match="expires_in"):
+            storage.create_signed_read_url("observations/media-1.jpg", expires_in=invalid_ttl)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "/observations/media-1.jpg",
+        "observations/../secret.jpg",
+        "observations//media-1.jpg",
+        "observations\\media-1.jpg",
+        "observations/media 1.jpg",
+    ],
+)
+def test_storage_rejects_unsafe_paths(bad_path):
+    storage = make_storage(lambda req: httpx.Response(200, json={}, request=req))
+    with pytest.raises(ValueError, match="storage path"):
+        storage.create_signed_upload_url(bad_path)
+
+
+@pytest.mark.parametrize("timeout", [0.0, -2.0, 10.0])
+def test_storage_rejects_out_of_bounds_timeout(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        make_storage(lambda req: httpx.Response(200, json={}, request=req), timeout=timeout)
+
+
+def test_storage_errors_never_leak_upstream_text():
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            500,
+            json={"message": "internal s3 bucket credentials error"},
+            request=request,
+        )
+
+    with pytest.raises(StorageError) as err:
+        make_storage(fail_handler).create_signed_upload_url("observations/media-1.jpg")
+    assert "internal s3 bucket credentials error" not in str(err.value)
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("private socket read timeout", request=request)
+
+    with pytest.raises(StorageError) as timeout_err:
+        make_storage(timeout_handler).download_object("observations/media-1.jpg")
+    assert "private socket read timeout" not in str(timeout_err.value)

@@ -169,3 +169,34 @@ def test_transport_never_retries_a_dropped_write():
 
     assert len(calls) == 1
     transport.close()
+
+
+def test_get_supabase_accepts_injectable_transport_without_caching(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=[{"id": 1}], request=request)
+
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_test")
+
+    first = supabase_client.get_supabase(transport=httpx.MockTransport(handler))
+    second = supabase_client.get_supabase(transport=httpx.MockTransport(handler))
+    result = first.table("privacy_notice").select("id").limit(1).execute()
+
+    assert first is not second
+    assert result.data == [{"id": 1}]
+    assert len(seen) == 1
+    assert seen[0].headers["authorization"] == "Bearer sb_secret_test"
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, 10.0])
+def test_get_supabase_rejects_out_of_bounds_timeout(monkeypatch, timeout):
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_URL", "https://sentinel.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_test")
+
+    with pytest.raises(ValueError, match="timeout"):
+        supabase_client.get_supabase(timeout=timeout)
