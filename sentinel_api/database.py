@@ -295,6 +295,15 @@ class SupabaseDatabase:
 
     def run_retention_purge(self) -> list[str]:
         result = self._rpc("run_retention_purge", {})
+        return self._extract_storage_paths(result)
+
+    def erase_contributor(self, account_uuid: str) -> list[str]:
+        self._validate_non_empty_id(account_uuid, "account_uuid")
+        result = self._rpc("erase_contributor", {"p_account": account_uuid})
+        return self._extract_storage_paths(result)
+
+    @staticmethod
+    def _extract_storage_paths(result: object) -> list[str]:
         if not isinstance(result, list):
             raise DatabaseError("Supabase returned an invalid response")
         paths: list[str] = []

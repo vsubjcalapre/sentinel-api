@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 
@@ -168,9 +169,11 @@ class SupabaseStorage:
         self,
         path: str,
         *,
+        exif_stripped_at: datetime | str | None,
         expires_in: int = DEFAULT_SIGNED_READ_TTL_SECONDS,
     ) -> str:
         clean_path = self._validate_path(path)
+        self._validate_exif_stripped_at(exif_stripped_at)
         if (
             isinstance(expires_in, bool)
             or not isinstance(expires_in, int)
@@ -267,6 +270,16 @@ class SupabaseStorage:
         if not isinstance(payload, dict):
             raise StorageError("Supabase Storage returned an invalid response")
         return payload
+
+    @staticmethod
+    def _validate_exif_stripped_at(exif_stripped_at: datetime | str | None) -> None:
+        if isinstance(exif_stripped_at, datetime):
+            return
+        if isinstance(exif_stripped_at, str) and exif_stripped_at.strip():
+            return
+        raise ValueError(
+            "cannot issue signed read URL before exif_stripped_at is set"
+        )
 
     @staticmethod
     def _validate_path(path: str) -> str:
