@@ -4,6 +4,8 @@ from flask import Flask, jsonify
 from werkzeug.exceptions import HTTPException
 
 from sentinel_api.auth import (
+    ConsentRequiredError,
+    InsufficientRoleError,
     InvalidBearerToken,
     MissingBearerToken,
     SessionAuthenticationNotConfigured,
@@ -25,8 +27,13 @@ def register_error_handlers(app: Flask) -> None:
         return jsonify(make_envelope(None, OperationCode.AUTH_NOT_CONFIGURED)), 503
 
     @app.errorhandler(OwnershipConflictError)
-    def handle_ownership_conflict(_error):
+    @app.errorhandler(InsufficientRoleError)
+    def handle_forbidden(_error):
         return jsonify(make_envelope(None, OperationCode.FORBIDDEN)), 403
+
+    @app.errorhandler(ConsentRequiredError)
+    def handle_consent_required(_error):
+        return jsonify(make_envelope(None, OperationCode.CONSENT_REQUIRED)), 403
 
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):
