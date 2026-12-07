@@ -10,8 +10,10 @@ python3 app.py
 ```
 
 The local server listens on `127.0.0.1:5000` by default. Set `PORT` to change the
-port. The health endpoint is `GET /api/health` and works without Supabase or
-Gemini credentials configured.
+port. The health endpoint is `GET /v1/health` (with `GET /api/health` kept as a
+backwards-compatible alias) and the OpenAPI 3.1 contract is served at
+`GET /v1/openapi.json`; both work without Supabase or Gemini credentials
+configured.
 
 ## Test
 
@@ -88,10 +90,16 @@ Adapters validate their required variables at construction time via
 
 ## API rules
 
-- Define HTTP routes in `app.py`; keep shared logic in `sentinel_api/`.
-- Every response uses `{data, feedback: {opCode, message}}`. Register operation
-  codes and their plain client-facing messages only in
-  `sentinel_api/operation_codes.py`.
+- Define HTTP routes in `app.py` (under the `/v1` Blueprint); keep shared logic
+  in `sentinel_api/`.
+- Every JSON API response uses `{data, feedback: {opCode, message}}`, with the
+  explicit exception of raw contract/export documents (`GET /v1/openapi.json`
+  and CSV report exports). Register operation codes and their plain
+  client-facing messages only in `sentinel_api/operation_codes.py`.
+- Record security-relevant actions exclusively through `sentinel_api/audit.py`
+  (`record_audit_event`) using closed `AuditAction` and `AuditEntityType` enums
+  and canonical UUIDs — never write **Observation** content or PII to the
+  **Audit Log**.
 - Never return exception text to clients. Unexpected and database exceptions
   are logged server-side; do not log request bodies, IP addresses, bearer
   tokens, or secret environment variables.

@@ -24,50 +24,69 @@ def make_app():
 def test_health_works_without_external_credentials():
     settings = Settings.from_environment({})
     app = create_app(settings)
-    response = app.test_client().get("/api/health")
+    client = app.test_client()
 
-    assert app.config["SETTINGS"] is settings
-    assert response.status_code == 200
-    assert response.get_json() == {
-        "data": {"status": "ok"},
-        "feedback": {
-            "opCode": OperationCode.HEALTH_OK.value,
-            "message": "Service is healthy.",
-        },
-    }
+    for path in ("/v1/health", "/api/health"):
+        response = client.get(path)
+
+        assert app.config["SETTINGS"] is settings
+        assert response.status_code == 200
+        assert response.get_json() == {
+            "data": {"status": "ok"},
+            "feedback": {
+                "opCode": OperationCode.HEALTH_OK.value,
+                "message": "Service is healthy.",
+            },
+        }
 
 
 def test_allowlisted_origin_receives_cors_headers():
-    response = make_app().test_client().get(
-        "/api/health",
-        headers={"Origin": "https://client.example"},
-    )
+    client = make_app().test_client()
+    for path in ("/v1/health", "/v1/openapi.json", "/api/health"):
+        response = client.get(
+            path,
+            headers={"Origin": "https://client.example"},
+        )
 
-    assert response.headers["Access-Control-Allow-Origin"] == "https://client.example"
-    assert "Origin" in response.headers["Vary"]
+        assert response.headers["Access-Control-Allow-Origin"] == "https://client.example"
+        assert "Origin" in response.headers["Vary"]
 
 
 def test_cors_preflight_rejects_unlisted_origins():
-    response = make_app().test_client().options(
-        "/api/health",
-        headers={"Origin": "https://unlisted.example"},
-    )
+    client = make_app().test_client()
+    for path in ("/v1/health", "/v1/openapi.json", "/api/health"):
+        response = client.options(
+            path,
+            headers={"Origin": "https://unlisted.example"},
+        )
 
-    assert response.status_code == 403
-    assert response.get_json()["feedback"]["opCode"] == (
-        OperationCode.CORS_ORIGIN_DENIED.value
-    )
-    assert "Access-Control-Allow-Origin" not in response.headers
+        assert response.status_code == 403
+        assert response.get_json()["feedback"]["opCode"] == (
+            OperationCode.CORS_ORIGIN_DENIED.value
+        )
+        assert "Access-Control-Allow-Origin" not in response.headers
 
 
 def test_cors_preflight_allows_only_registered_route_methods():
+    client = make_app().test_client()
+    for path in ("/v1/health", "/v1/openapi.json", "/api/health"):
+        response = client.options(
+            path,
+            headers={"Origin": "https://client.example"},
+        )
+
+        assert response.status_code == 200
+        assert response.headers["Access-Control-Allow-Methods"] == "GET, OPTIONS"
+
+
+def test_cors_preflight_on_unknown_route_returns_not_found():
     response = make_app().test_client().options(
-        "/api/health",
+        "/v1/does-not-exist",
         headers={"Origin": "https://client.example"},
     )
 
-    assert response.status_code == 200
-    assert response.headers["Access-Control-Allow-Methods"] == "GET, OPTIONS"
+    assert response.status_code == 404
+    assert response.get_json()["feedback"]["opCode"] == OperationCode.NOT_FOUND.value
 
 
 def test_not_found_response_uses_envelope():

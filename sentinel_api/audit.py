@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from enum import Enum
+from typing import Protocol
+from uuid import UUID
+
+
+class AuditEntityType(str, Enum):
+    PROFILE = "profile"
+    OBSERVATION = "observation"
+    OBSERVATION_MEDIA = "observation_media"
+    REPORT = "report"
+    RETENTION_PURGE = "retention_purge"
+
+
+class AuditAction(str, Enum):
+    PROFILE_UPDATED = "profile.updated"
+    CONSENT_RECORDED = "consent.recorded"
+    UPLOAD_URL_ISSUED = "upload.url_issued"
+    OBSERVATION_SUBMITTED = "observation.submitted"
+    OBSERVATION_UPDATED = "observation.updated"
+    OBSERVATION_WITHDRAWN = "observation.withdrawn"
+    AI_ANALYSIS_RETRIED = "ai_analysis.retried"
+    OBSERVATION_CLAIMED = "observation.claimed"
+    OBSERVATION_UNCLAIMED = "observation.unclaimed"
+    OBSERVATION_APPROVED = "observation.approved"
+    OBSERVATION_CHANGES_REQUESTED = "observation.changes_requested"
+    OBSERVATION_REJECTED = "observation.rejected"
+    OBSERVATION_SENSITIVITY_FLAGGED = "observation.sensitivity_flagged"
+    OBSERVATION_SENSITIVITY_UNFLAGGED = "observation.sensitivity_unflagged"
+    REPORT_VIEWED = "report.viewed"
+    REPORT_EXPORTED = "report.exported"
+    RETENTION_PURGE_EXECUTED = "retention_purge.executed"
+
+
+_SYSTEM_ACTIONS: frozenset[AuditAction] = frozenset(
+    {
+        AuditAction.RETENTION_PURGE_EXECUTED,
+    }
+)
+
+_ENTITY_OPTIONAL_ACTIONS: frozenset[AuditAction] = frozenset(
+    {
+        AuditAction.REPORT_VIEWED,
+        AuditAction.REPORT_EXPORTED,
+        AuditAction.RETENTION_PURGE_EXECUTED,
+    }
+)
+
+
+class AuditDatabase(Protocol):
+    def insert(
+        self,
+        table: str,
+        row: Mapping[str, object],
+    ) -> dict[str, object]: ...
+
+
+def _validate_uuid(value: object, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a canonical UUID string")
+    try:
+        parsed = UUID(value)
+    except ValueError as error:
+        raise ValueError(f"{field_name} must be a canonical UUID string") from error
+    if str(parsed) != value.lower():
+        raise ValueError(f"{field_name} must be a canonical UUID string")
+    return str(parsed)
+
+
+def record_audit_event(
+    db: AuditDatabase,
+    *,
+    actor: str | None,
+    action: AuditAction,
+    entity_type: AuditEntityType,
+    entity_uuid: str | None = None,
+) -> dict[str, object]:
+    """Write an immutable Audit Log entry with identifiers only (never Observation content)."""
+    if not isinstance(action, AuditAction):
+        raise TypeError("action must be an AuditAction enum member")
+    if not isinstance(entity_type, AuditEntityType):
+        raise TypeError("entity_type must be an AuditEntityType enum member")
+
+    if actor is None:
+        if action not in _SYSTEM_ACTIONS:
+            raise ValueError(f"actor is required for {action.value}")
+        normalized_actor: str | None = None
+    else:
+        normalized_actor = _validate_uuid(actor, "actor")
+
+    if entity_uuid is None:
+        if action not in _ENTITY_OPTIONAL_ACTIONS:
+            raise ValueError(f"entity_uuid is required for {action.value}")
+        normalized_entity_uuid: str | None = None
+    else:
+        normalized_entity_uuid = _validate_uuid(entity_uuid, "entity_uuid")
+
+    payload: dict[str, object] = {
+        "action": action.value,
+        "entityType": entity_type.value,
+        "entityUuid": normalized_entity_uuid,
+        "createdBy": normalized_actor,
+    }
+    return db.insert("audit_log", payload)
+
+
+__all__ = [
+    "AuditAction",
+    "AuditDatabase",
+    "AuditEntityType",
+    "record_audit_event",
+]

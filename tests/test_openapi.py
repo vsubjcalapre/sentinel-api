@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import re
+
+from app import create_app
+from sentinel_api.config import Settings
+from sentinel_api.operation_codes import OperationCode
+
+_FLASK_PARAM = re.compile(r"<(?:[^:>]+:)?([^>]+)>")
+
+
+def _flask_rule_to_openapi_path(rule: str) -> str:
+    return _FLASK_PARAM.sub(r"{\1}", rule)
+
+
+def test_openapi_endpoint_returns_valid_raw_openapi_3_1_without_credentials():
+    app = create_app(Settings.from_environment({}))
+
+    response = app.test_client().get("/v1/openapi.json")
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/json"
+
+    document = response.get_json()
+    assert isinstance(document, dict)
+    assert document["openapi"] == "3.1.0"
+    assert "data" not in document
+    assert "feedback" not in document
+    assert document["info"]["title"] == "BioMap Leyte API"
+    assert isinstance(document["info"]["version"], str)
+    assert document["info"]["version"]
+
+
+def test_openapi_paths_match_registered_v1_routes_and_exclude_legacy_alias():
+    app = create_app(Settings.from_environment({}))
+    document = app.test_client().get("/v1/openapi.json").get_json()
+
+    expected_paths: dict[str, set[str]] = {}
+    for rule in app.url_map.iter_rules():
+        if not rule.rule.startswith("/v1/"):
+            continue
+        openapi_path = _flask_rule_to_openapi_path(rule.rule)
+        methods = {
+            method.lower()
+            for method in (rule.methods or set())
+            if method not in {"HEAD", "OPTIONS"}
+        }
+        expected_paths.setdefault(openapi_path, set()).update(methods)
+
+    documented_paths = {
+        path: {method.lower() for method in operations.keys()}
+        for path, operations in document["paths"].items()
+    }
+
+    assert documented_paths == expected_paths
+    assert "/v1/health" in documented_paths
+    assert "/v1/openapi.json" in documented_paths
+    assert "/api/health" not in documented_paths
+
+
+def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
+    app = create_app(Settings.from_environment({}))
+    document = app.test_client().get("/v1/openapi.json").get_json()
+
+    schemas = document["components"]["schemas"]
+    assert "Envelope" in schemas
+    assert "Feedback" in schemas
+    assert "OperationCode" in schemas
+    assert "HealthResponse" in schemas
+    assert "ErrorResponse" in schemas
+
+    assert set(schemas["OperationCode"]["enum"]) == {code.value for code in OperationCode}
+
+    security_schemes = document["components"]["securitySchemes"]
+    assert security_schemes["BearerAuth"] == {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+    }
