@@ -15,6 +15,7 @@ from sentinel_api.auth import (
     InvalidBearerToken,
     Session,
     SupabaseJwtVerifier,
+    UserRole,
     authenticate_bearer_token,
     current_user,
     require_auth,
@@ -179,7 +180,7 @@ def test_jwt_verifier_rejects_expired_wrong_claims_unsupported_algs_and_jwks_fai
         with pytest.raises(InvalidBearerToken):
             authenticate_bearer_token(f"Bearer {token}", verifier)
 
-    # Explicit SUPABASE_JWKS_URL without SUPABASE_URL verifies valid tokens and still requires non-empty iss.
+    # Explicit SUPABASE_JWKS_URL without SUPABASE_URL derives exact issuer from JWKS URL.
     jwks_url_only = SupabaseJwtVerifier(
         settings=Settings(supabase_jwks_url=JWKS_URL),
         transport=httpx.MockTransport(
@@ -190,11 +191,12 @@ def test_jwt_verifier_rejects_expired_wrong_claims_unsupported_algs_and_jwks_fai
     assert authenticate_bearer_token(f"Bearer {valid_token}", jwks_url_only).account_uuid == (
         "11111111-1111-4111-8111-111111111111"
     )
-    with pytest.raises(InvalidBearerToken):
-        authenticate_bearer_token(
-            f"Bearer {_sign_token(ec_key, alg='ES256', kid='ec-1', iss=None)}",
-            jwks_url_only,
-        )
+    for bad_iss in (None, "https://other-project.supabase.co/auth/v1"):
+        with pytest.raises(InvalidBearerToken):
+            authenticate_bearer_token(
+                f"Bearer {_sign_token(ec_key, alg='ES256', kid='ec-1', iss=bad_iss)}",
+                jwks_url_only,
+            )
 
     # Failing JWKS endpoint fails closed without leaking upstream error details.
     failing_verifier = SupabaseJwtVerifier(
@@ -293,14 +295,14 @@ def _make_guard_app(
         return make_envelope({"createdBy": user.account_uuid}, OperationCode.HEALTH_OK)
 
     @app.post("/test/review")
-    @require_role("reviewer", "administrator")
+    @require_role(UserRole.REVIEWER, UserRole.ADMINISTRATOR)
     def review_action():
-        return make_envelope({"role": current_user().role}, OperationCode.HEALTH_OK)
+        return make_envelope({"role": current_user().role.value}, OperationCode.HEALTH_OK)
 
     @app.get("/test/reports")
     @require_role("administrator")
     def administrator_reports():
-        return make_envelope({"role": current_user().role}, OperationCode.HEALTH_OK)
+        return make_envelope({"role": current_user().role.value}, OperationCode.HEALTH_OK)
 
     return app, fake_db, secret
 
