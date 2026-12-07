@@ -92,6 +92,33 @@ def test_download_object_raises_not_found_and_enforces_10mb_cap():
         not_found_storage.download_object("observations/missing.jpg")
     assert "Object not found" not in str(err.value)
 
+    supabase_400_not_found = make_storage(
+        lambda req: httpx.Response(
+            400,
+            json={
+                "statusCode": "404",
+                "error": "not_found",
+                "message": "Object not found",
+                "code": "NoSuchKey",
+            },
+            request=req,
+        )
+    )
+    with pytest.raises(StorageObjectNotFoundError) as err400:
+        supabase_400_not_found.download_object("observations/missing.jpg")
+    assert "Object not found" not in str(err400.value)
+
+    generic_400 = make_storage(
+        lambda req: httpx.Response(
+            400,
+            json={"statusCode": "400", "error": "InvalidRequest", "message": "bad"},
+            request=req,
+        )
+    )
+    with pytest.raises(StorageError) as generic_err:
+        generic_400.download_object("observations/bad.jpg")
+    assert not isinstance(generic_err.value, StorageObjectNotFoundError)
+
     oversized_storage = make_storage(
         lambda req: httpx.Response(
             200,

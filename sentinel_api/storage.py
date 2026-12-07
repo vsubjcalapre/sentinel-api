@@ -229,9 +229,27 @@ class SupabaseStorage:
             return f"{self._base_url}/storage/v1{raw_url}"
         return f"{self._base_url}/storage/v1/{raw_url}"
 
-    @staticmethod
-    def _raise_for_status(response: httpx.Response, *, allow_not_found: bool) -> None:
-        if allow_not_found and response.status_code == 404:
+    @classmethod
+    def _is_not_found_response(cls, response: httpx.Response) -> bool:
+        if response.status_code == 404:
+            return True
+        if response.status_code != 400:
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        return (
+            str(payload.get("statusCode", "")) == "404"
+            or payload.get("error") == "not_found"
+            or payload.get("code") == "NoSuchKey"
+        )
+
+    @classmethod
+    def _raise_for_status(cls, response: httpx.Response, *, allow_not_found: bool) -> None:
+        if allow_not_found and cls._is_not_found_response(response):
             raise StorageObjectNotFoundError("Storage object was not found")
         if not 200 <= response.status_code < 300:
             raise StorageError("Supabase Storage request failed")
