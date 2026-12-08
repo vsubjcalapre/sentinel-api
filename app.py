@@ -34,6 +34,11 @@ from sentinel_api.public_exploration import (
     parse_observation_filters,
     parse_pagination,
 )
+from sentinel_api.retention_purge import (
+    CronSecretNotConfiguredError,
+    execute_retention_purge,
+    verify_cron_authorization,
+)
 from sentinel_api.storage import SupabaseStorage
 
 
@@ -202,6 +207,24 @@ def create_app(
             else OperationCode.AI_ANALYSIS_UNAVAILABLE
         )
         return make_envelope(analysis, op_code)
+
+    @v1.route("/internal/retention-purge", methods=["GET", "POST"])
+    def v1_internal_retention_purge():
+        try:
+            verify_cron_authorization(
+                request.headers.get("Authorization"),
+                app_settings,
+            )
+        except CronSecretNotConfiguredError:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+
+        summary = execute_retention_purge(get_database(), get_storage())
+        if summary.storage_objects_failed > 0:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        return make_envelope(
+            summary.to_dict(),
+            OperationCode.RETENTION_PURGE_COMPLETED,
+        )
 
     app.register_blueprint(v1)
     app.add_url_rule("/api/health", endpoint="legacy_health", view_func=health, methods=["GET"])
