@@ -11,6 +11,7 @@ from sentinel_api.ai_analysis import (
     AiRetryInvalidStatusError,
     AiRetryNotFoundError,
     AiRetryRateLimitedError,
+    AiStatus,
     DatabaseAiRateLimiter,
     GeminiSpeciesSuggestionProvider,
     SpeciesSuggestionProvider,
@@ -69,10 +70,13 @@ def create_app(
             app.config["STORAGE"] = storage_client
         return storage_client
 
-    def get_ai_provider() -> SpeciesSuggestionProvider:
+    def get_ai_provider() -> SpeciesSuggestionProvider | None:
         provider = app.config.get("AI_PROVIDER")
         if provider is None:
-            provider = GeminiSpeciesSuggestionProvider(settings=app_settings)
+            try:
+                provider = GeminiSpeciesSuggestionProvider(settings=app_settings)
+            except ValueError:
+                return None
             app.config["AI_PROVIDER"] = provider
         return provider
 
@@ -194,7 +198,7 @@ def create_app(
 
         op_code = (
             OperationCode.AI_ANALYSIS_COMPLETED
-            if analysis["status"] == "completed"
+            if analysis["status"] == AiStatus.COMPLETED.value
             else OperationCode.AI_ANALYSIS_UNAVAILABLE
         )
         return make_envelope(analysis, op_code)

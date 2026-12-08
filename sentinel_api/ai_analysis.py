@@ -7,7 +7,8 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, Protocol
+from enum import Enum
+from typing import Any, Protocol
 from uuid import UUID
 
 import httpx
@@ -35,16 +36,20 @@ GLOBAL_RPM_WINDOW_SECONDS = 60
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 
-AI_ERROR_CODES: frozenset[str] = frozenset(
-    {
-        "gemini_timeout",
-        "gemini_http_error",
-        "gemini_invalid_response",
-        "gemini_not_configured",
-        "gemini_rate_limited",
-        "gemini_insufficient_input",
-    }
-)
+class AiStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class AiErrorCode(str, Enum):
+    GEMINI_TIMEOUT = "gemini_timeout"
+    GEMINI_HTTP_ERROR = "gemini_http_error"
+    GEMINI_INVALID_RESPONSE = "gemini_invalid_response"
+    GEMINI_NOT_CONFIGURED = "gemini_not_configured"
+    GEMINI_RATE_LIMITED = "gemini_rate_limited"
+    GEMINI_INSUFFICIENT_INPUT = "gemini_insufficient_input"
 
 _RETRYABLE_OBSERVATION_STATUSES: frozenset[str] = frozenset(
     {"pending", "claimed", "needs_changes"}
@@ -161,11 +166,11 @@ class SpeciesSuggestionInput:
 
 @dataclass(frozen=True)
 class SpeciesSuggestionResult:
-    status: Literal["completed", "failed"]
+    status: AiStatus
     provider: str = AI_PROVIDER_GEMINI
     model: str = AI_MODEL_DEFAULT
     suggestions: tuple[SpeciesSuggestion, ...] = ()
-    error_code: str | None = None
+    error_code: AiErrorCode | None = None
 
 
 class SpeciesSuggestionProvider(Protocol):
@@ -185,18 +190,14 @@ class GeminiSpeciesSuggestionProvider:
         model: str = AI_MODEL_DEFAULT,
     ) -> None:
         self._timeout = validate_timeout(timeout)
-        self._settings = settings
+        resolved_settings = settings or Settings.from_environment()
+        gemini_config = resolved_settings.require_gemini()
+        self._api_key = gemini_config.api_key
         self._transport = transport
         self.provider_name = AI_PROVIDER_GEMINI
         self.model_name = model
 
     def suggest(self, request: SpeciesSuggestionInput) -> SpeciesSuggestionResult:
-        resolved_settings = self._settings or Settings.from_environment()
-        try:
-            gemini_config = resolved_settings.require_gemini()
-        except ValueError:
-            return self._failed("gemini_not_configured")
-
         payload = self._build_request_payload(request)
         endpoint = f"{GEMINI_BASE_URL}/v1beta/models/{self.model_name}:generateContent"
 
@@ -206,46 +207,53 @@ class GeminiSpeciesSuggestionProvider:
                 transport=self._transport,
                 http2=False,
             ) as client:
-                response = client.post(
+                with client.stream(
+                    "POST",
                     endpoint,
                     headers={
-                        "x-goog-api-key": gemini_config.api_key,
+                        "x-goog-api-key": self._api_key,
                         "Content-Type": "application/json",
                     },
                     json=payload,
-                )
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        _LOGGER.warning(
+                            "Gemini AI Analysis returned HTTP status %d",
+                            response.status_code,
+                        )
+                        return self._failed(AiErrorCode.GEMINI_HTTP_ERROR)
+
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    for chunk in response.iter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_GEMINI_RESPONSE_BYTES:
+                            _LOGGER.warning("Gemini AI Analysis response exceeded size cap")
+                            return self._failed(AiErrorCode.GEMINI_INVALID_RESPONSE)
+                        chunks.append(chunk)
+                    raw_body = b"".join(chunks)
         except httpx.TimeoutException:
             _LOGGER.warning("Gemini AI Analysis request timed out")
-            return self._failed("gemini_timeout")
+            return self._failed(AiErrorCode.GEMINI_TIMEOUT)
         except httpx.HTTPError:
             _LOGGER.warning("Gemini AI Analysis HTTP transport failed")
-            return self._failed("gemini_http_error")
+            return self._failed(AiErrorCode.GEMINI_HTTP_ERROR)
 
-        if not 200 <= response.status_code < 300:
-            _LOGGER.warning(
-                "Gemini AI Analysis returned HTTP status %d", response.status_code
-            )
-            return self._failed("gemini_http_error")
-
-        if len(response.content) > MAX_GEMINI_RESPONSE_BYTES:
-            _LOGGER.warning("Gemini AI Analysis response exceeded size cap")
-            return self._failed("gemini_invalid_response")
-
-        suggestions = self._parse_response(response)
+        suggestions = self._parse_response(raw_body)
         if suggestions is None:
-            return self._failed("gemini_invalid_response")
+            return self._failed(AiErrorCode.GEMINI_INVALID_RESPONSE)
 
         return SpeciesSuggestionResult(
-            status="completed",
+            status=AiStatus.COMPLETED,
             provider=self.provider_name,
             model=self.model_name,
             suggestions=suggestions,
             error_code=None,
         )
 
-    def _failed(self, error_code: str) -> SpeciesSuggestionResult:
+    def _failed(self, error_code: AiErrorCode) -> SpeciesSuggestionResult:
         return SpeciesSuggestionResult(
-            status="failed",
+            status=AiStatus.FAILED,
             provider=self.provider_name,
             model=self.model_name,
             suggestions=(),
@@ -290,10 +298,10 @@ class GeminiSpeciesSuggestionProvider:
         }
 
     @staticmethod
-    def _parse_response(response: httpx.Response) -> tuple[SpeciesSuggestion, ...] | None:
+    def _parse_response(raw_body: bytes) -> tuple[SpeciesSuggestion, ...] | None:
         try:
-            body = response.json()
-        except ValueError:
+            body = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             return None
         if not isinstance(body, dict):
             return None
@@ -375,9 +383,9 @@ def _validate_suggestion(item: object) -> SpeciesSuggestion | None:
 
 def project_ai_analysis(row: Mapping[str, object]) -> dict[str, object]:
     """Build the client-facing AI Analysis projection with server-enforced disclaimer."""
-    status = str(row.get("status") or "failed")
+    status = str(row.get("status") or AiStatus.FAILED.value)
     suggestions: list[dict[str, object]] = []
-    if status == "completed":
+    if status == AiStatus.COMPLETED.value:
         structured = row.get("structuredResult")
         if isinstance(structured, Mapping):
             raw_suggestions = structured.get("suggestions")
@@ -411,7 +419,6 @@ class AiRateLimiter(Protocol):
         self,
         db: Any,
         *,
-        observation_uuid: str,
         account_uuid: str,
         existing_analysis: Mapping[str, object] | None,
         now: datetime | None = None,
@@ -445,7 +452,6 @@ class DatabaseAiRateLimiter:
         self,
         db: Any,
         *,
-        observation_uuid: str,
         account_uuid: str,
         existing_analysis: Mapping[str, object] | None,
         now: datetime | None = None,
@@ -512,24 +518,33 @@ class DatabaseAiRateLimiter:
         return RateLimitDecision(allowed=True)
 
 
+def _sanitize_error_code(error_code: AiErrorCode | str | None) -> AiErrorCode:
+    if isinstance(error_code, AiErrorCode):
+        return error_code
+    if isinstance(error_code, str):
+        try:
+            return AiErrorCode(error_code)
+        except ValueError:
+            return AiErrorCode.GEMINI_INVALID_RESPONSE
+    return AiErrorCode.GEMINI_INVALID_RESPONSE
+
+
 def run_species_suggestion(
     db: Any,
     storage: Any | None,
     observation: Mapping[str, object],
     *,
-    provider: SpeciesSuggestionProvider,
+    provider: SpeciesSuggestionProvider | None = None,
     rate_limiter: AiRateLimiter | None = None,
-    check_global_rate_limit: bool = True,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, object]:
     """Run synchronous species suggestion for an Observation without blocking callers."""
     observation_uuid = str(observation["uuid"])
     now = _utc_now(now_fn() if now_fn is not None else None)
-    started_at_iso = now.isoformat()
     provider_name = getattr(provider, "provider_name", AI_PROVIDER_GEMINI)
     model_name = getattr(provider, "model_name", AI_MODEL_DEFAULT)
 
-    if check_global_rate_limit and rate_limiter is not None:
+    if rate_limiter is not None:
         try:
             decision = rate_limiter.check_submission(db, now=now)
         except Exception:
@@ -539,13 +554,27 @@ def run_species_suggestion(
             return _persist_ai_result(
                 db,
                 observation_uuid=observation_uuid,
-                provider_name=provider_name,
-                model_name=model_name,
-                started_at_iso=started_at_iso,
-                status="failed",
-                structured_result=None,
-                error_code="gemini_rate_limited",
+                result=SpeciesSuggestionResult(
+                    status=AiStatus.FAILED,
+                    provider=provider_name,
+                    model=model_name,
+                    error_code=AiErrorCode.GEMINI_RATE_LIMITED,
+                ),
+                started_at_iso=None,
             )
+
+    if provider is None:
+        return _persist_ai_result(
+            db,
+            observation_uuid=observation_uuid,
+            result=SpeciesSuggestionResult(
+                status=AiStatus.FAILED,
+                provider=provider_name,
+                model=model_name,
+                error_code=AiErrorCode.GEMINI_NOT_CONFIGURED,
+            ),
+            started_at_iso=None,
+        )
 
     photo_bytes, photo_mime = _load_first_stripped_photo(db, storage, observation_uuid)
     suggestion_input = SpeciesSuggestionInput(
@@ -563,56 +592,33 @@ def run_species_suggestion(
         return _persist_ai_result(
             db,
             observation_uuid=observation_uuid,
-            provider_name=provider_name,
-            model_name=model_name,
-            started_at_iso=started_at_iso,
-            status="failed",
-            structured_result=None,
-            error_code="gemini_insufficient_input",
+            result=SpeciesSuggestionResult(
+                status=AiStatus.FAILED,
+                provider=provider_name,
+                model=model_name,
+                error_code=AiErrorCode.GEMINI_INSUFFICIENT_INPUT,
+            ),
+            started_at_iso=None,
         )
 
+    started_at_iso = _utc_now(now_fn() if now_fn is not None else None).isoformat()
     try:
         result = provider.suggest(suggestion_input)
     except Exception:
         _LOGGER.warning("AI Analysis provider raised an unexpected exception")
         result = SpeciesSuggestionResult(
-            status="failed",
+            status=AiStatus.FAILED,
             provider=provider_name,
             model=model_name,
             suggestions=(),
-            error_code="gemini_http_error",
+            error_code=AiErrorCode.GEMINI_HTTP_ERROR,
         )
 
-    if result.status == "completed":
-        structured_result: dict[str, object] | None = {
-            "disclaimer": AI_DISCLAIMER,
-            "suggestions": [item.to_api_dict() for item in result.suggestions[:MAX_SUGGESTIONS]],
-        }
-        return _persist_ai_result(
-            db,
-            observation_uuid=observation_uuid,
-            provider_name=result.provider,
-            model_name=result.model,
-            started_at_iso=started_at_iso,
-            status="completed",
-            structured_result=structured_result,
-            error_code=None,
-        )
-
-    sanitized_error = (
-        result.error_code
-        if result.error_code in AI_ERROR_CODES
-        else "gemini_invalid_response"
-    )
     return _persist_ai_result(
         db,
         observation_uuid=observation_uuid,
-        provider_name=result.provider,
-        model_name=result.model,
+        result=result,
         started_at_iso=started_at_iso,
-        status="failed",
-        structured_result=None,
-        error_code=sanitized_error,
     )
 
 
@@ -620,24 +626,34 @@ def _persist_ai_result(
     db: Any,
     *,
     observation_uuid: str,
-    provider_name: str,
-    model_name: str,
-    started_at_iso: str,
-    status: Literal["completed", "failed"],
-    structured_result: dict[str, object] | None,
-    error_code: str | None,
+    result: SpeciesSuggestionResult,
+    started_at_iso: str | None,
 ) -> dict[str, object]:
+    if result.status == AiStatus.COMPLETED:
+        status_value = AiStatus.COMPLETED.value
+        structured_result: dict[str, object] | None = {
+            "disclaimer": AI_DISCLAIMER,
+            "suggestions": [
+                item.to_api_dict() for item in result.suggestions[:MAX_SUGGESTIONS]
+            ],
+        }
+        error_message: str | None = None
+    else:
+        status_value = AiStatus.FAILED.value
+        structured_result = None
+        error_message = _sanitize_error_code(result.error_code).value
+
     row = db.upsert(
         "ai_analysis",
         {
             "observationUuid": observation_uuid,
-            "provider": provider_name,
-            "model": model_name,
+            "provider": result.provider,
+            "model": result.model,
             "analysisType": AI_ANALYSIS_TYPE_SPECIES,
             "structuredResult": structured_result,
-            "status": status,
+            "status": status_value,
             "startedAt": started_at_iso,
-            "errorMessage": error_code,
+            "errorMessage": error_message,
         },
         on_conflict=("observationUuid", "analysisType"),
     )
@@ -733,7 +749,7 @@ def retry_species_suggestion(
     *,
     observation_uuid: str,
     account_uuid: str,
-    provider: SpeciesSuggestionProvider,
+    provider: SpeciesSuggestionProvider | None,
     rate_limiter: AiRateLimiter,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, object]:
@@ -767,13 +783,12 @@ def retry_species_suggestion(
             QueryFilter(column="analysisType", operator="eq", value=AI_ANALYSIS_TYPE_SPECIES),
         ],
     )
-    if existing_analysis is None or existing_analysis.get("status") != "failed":
+    if existing_analysis is None or existing_analysis.get("status") != AiStatus.FAILED.value:
         raise AiRetryConflictError
 
     now = _utc_now(now_fn() if now_fn is not None else None)
     decision = rate_limiter.check_retry(
         db,
-        observation_uuid=canonical_uuid,
         account_uuid=account_uuid,
         existing_analysis=existing_analysis,
         now=now,
@@ -795,6 +810,5 @@ def retry_species_suggestion(
         observation,
         provider=provider,
         rate_limiter=None,
-        check_global_rate_limit=False,
         now_fn=lambda: now,
     )

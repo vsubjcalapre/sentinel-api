@@ -15,12 +15,16 @@ from sentinel_api.ai_analysis import (
     AI_DISCLAIMER,
     AI_MODEL_DEFAULT,
     AI_PROVIDER_GEMINI,
+    MAX_GEMINI_RESPONSE_BYTES,
+    AiErrorCode,
+    AiStatus,
     DatabaseAiRateLimiter,
     GeminiSpeciesSuggestionProvider,
     SpeciesSuggestion,
     SpeciesSuggestionInput,
     SpeciesSuggestionResult,
     project_ai_analysis,
+    retry_species_suggestion,
     run_species_suggestion,
 )
 from sentinel_api.config import Settings
@@ -155,18 +159,22 @@ def test_gemini_provider_accepts_empty_suggestions_and_caps_at_three():
     assert len(four_res.suggestions) == 3
 
 
+def test_gemini_provider_validates_api_key_at_construction_time():
+    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+        GeminiSpeciesSuggestionProvider(settings=Settings())
+
+
 @pytest.mark.parametrize(
     ("scenario", "expected_code"),
     [
-        ("missing_key", "gemini_not_configured"),
-        ("timeout", "gemini_timeout"),
-        ("http_500", "gemini_http_error"),
-        ("http_429", "gemini_http_error"),
-        ("bad_json", "gemini_invalid_response"),
-        ("missing_candidates", "gemini_invalid_response"),
-        ("invalid_confidence", "gemini_invalid_response"),
-        ("empty_common_name", "gemini_invalid_response"),
-        ("missing_rationale", "gemini_invalid_response"),
+        ("timeout", AiErrorCode.GEMINI_TIMEOUT),
+        ("http_500", AiErrorCode.GEMINI_HTTP_ERROR),
+        ("http_429", AiErrorCode.GEMINI_HTTP_ERROR),
+        ("bad_json", AiErrorCode.GEMINI_INVALID_RESPONSE),
+        ("missing_candidates", AiErrorCode.GEMINI_INVALID_RESPONSE),
+        ("invalid_confidence", AiErrorCode.GEMINI_INVALID_RESPONSE),
+        ("empty_common_name", AiErrorCode.GEMINI_INVALID_RESPONSE),
+        ("missing_rationale", AiErrorCode.GEMINI_INVALID_RESPONSE),
     ],
 )
 def test_gemini_provider_maps_failures_to_closed_sanitized_error_codes(scenario, expected_code):
@@ -229,18 +237,48 @@ def test_gemini_provider_maps_failures_to_closed_sanitized_error_codes(scenario,
             )
         raise AssertionError(f"Unhandled scenario: {scenario}")
 
-    settings = Settings() if scenario == "missing_key" else Settings(gemini_api_key="gm-key")
     provider = GeminiSpeciesSuggestionProvider(
-        settings=settings,
+        settings=Settings(gemini_api_key="gm-key"),
         transport=httpx.MockTransport(handler),
     )
     result = provider.suggest(
         SpeciesSuggestionInput(wildlife_category="bird", description="Nocturnal call")
     )
 
-    assert result.status == "failed"
+    assert result.status == AiStatus.FAILED
     assert result.error_code == expected_code
     assert result.suggestions == ()
+
+
+def test_gemini_provider_aborts_streaming_oversized_response_without_buffering_past_cap():
+    chunk_size = 16_384
+    total_chunks = 64  # 1 MiB total, well above MAX_GEMINI_RESPONSE_BYTES (256 KiB)
+    yielded_chunks = 0
+
+    class CountingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal yielded_chunks
+            for _ in range(total_chunks):
+                yielded_chunks += 1
+                yield b"a" * chunk_size
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=CountingStream(), request=request)
+
+    provider = GeminiSpeciesSuggestionProvider(
+        settings=Settings(gemini_api_key="gm-key"),
+        transport=httpx.MockTransport(handler),
+    )
+    result = provider.suggest(
+        SpeciesSuggestionInput(wildlife_category="bird", description="Large response test")
+    )
+
+    assert result.status == AiStatus.FAILED
+    assert result.error_code == AiErrorCode.GEMINI_INVALID_RESPONSE
+    assert result.suggestions == ()
+    max_expected_chunks = (MAX_GEMINI_RESPONSE_BYTES // chunk_size) + 1
+    assert yielded_chunks == max_expected_chunks
+    assert yielded_chunks < total_chunks
 
 
 def test_project_ai_analysis_enforces_server_disclaimer_and_hides_error_message():
@@ -635,6 +673,7 @@ def test_run_species_suggestion_records_insufficient_input_without_calling_provi
     assert stored["status"] == "failed"
     assert stored["errorMessage"] == "gemini_insufficient_input"
     assert stored["structuredResult"] is None
+    assert stored["startedAt"] is None
 
 
 def test_run_species_suggestion_records_rate_limited_non_blocking_when_global_rpm_exceeded():
@@ -649,7 +688,13 @@ def test_run_species_suggestion_records_rate_limited_non_blocking_when_global_rp
         }
         for i in range(10)
     ]
-    db = FakeAiDatabase({"ai_analysis": recent_rows})
+    db = FakeAiDatabase(
+        {
+            "observation": [_sample_observation()],
+            "ai_analysis": recent_rows,
+            "audit_log": [],
+        }
+    )
     storage = FakeStorage()
     provider = CapturingProvider()
     limiter = DatabaseAiRateLimiter()
@@ -668,6 +713,40 @@ def test_run_species_suggestion_records_rate_limited_non_blocking_when_global_rp
     assert provider.requests == []
     persisted = [r for r in db.tables["ai_analysis"] if r["observationUuid"] == OBS_UUID][0]
     assert persisted["errorMessage"] == "gemini_rate_limited"
+    assert persisted["startedAt"] is None
+
+    # Once the global RPM window clears, the rate-limited submission can be retried
+    # immediately without waiting for a 60s per-Observation cooldown.
+    db.tables["ai_analysis"] = [persisted]
+    retry_now = now + timedelta(seconds=5)
+    retried = retry_species_suggestion(
+        db,
+        storage,
+        observation_uuid=OBS_UUID,
+        account_uuid=USER_UUID,
+        provider=provider,
+        rate_limiter=limiter,
+        now_fn=lambda: retry_now,
+    )
+    assert retried["status"] == "completed"
+    assert len(provider.requests) == 1
+    updated = [r for r in db.tables["ai_analysis"] if r["observationUuid"] == OBS_UUID][0]
+    assert updated["startedAt"] == retry_now.isoformat()
+
+
+def test_run_species_suggestion_records_not_configured_without_started_at_when_provider_missing():
+    db = FakeAiDatabase({"observation_media": []})
+    storage = FakeStorage()
+
+    view = run_species_suggestion(db, storage, _sample_observation(), provider=None)
+
+    assert view["status"] == "failed"
+    assert view["suggestions"] == []
+    assert view["disclaimer"] == AI_DISCLAIMER
+    stored = db.tables["ai_analysis"][0]
+    assert stored["status"] == "failed"
+    assert stored["errorMessage"] == AiErrorCode.GEMINI_NOT_CONFIGURED.value
+    assert stored["startedAt"] is None
 
 
 def test_database_rate_limiter_enforces_cooldown_contributor_quota_and_global_rpm():
@@ -678,7 +757,6 @@ def test_database_rate_limiter_enforces_cooldown_contributor_quota_and_global_rp
     db_empty = FakeAiDatabase()
     decision = limiter.check_retry(
         db_empty,
-        observation_uuid=OBS_UUID,
         account_uuid=USER_UUID,
         existing_analysis={"startedAt": (now - timedelta(seconds=20)).isoformat()},
         now=now,
@@ -704,7 +782,6 @@ def test_database_rate_limiter_enforces_cooldown_contributor_quota_and_global_rp
     )
     decision_quota = limiter.check_retry(
         db_quota,
-        observation_uuid=OBS_UUID,
         account_uuid=USER_UUID,
         existing_analysis={"startedAt": (now - timedelta(seconds=120)).isoformat()},
         now=now,
@@ -729,7 +806,6 @@ def test_database_rate_limiter_enforces_cooldown_contributor_quota_and_global_rp
     )
     decision_rpm = limiter.check_retry(
         db_rpm,
-        observation_uuid=OBS_UUID,
         account_uuid=USER_UUID,
         existing_analysis={"startedAt": (now - timedelta(seconds=120)).isoformat()},
         now=now,
@@ -741,7 +817,6 @@ def test_database_rate_limiter_enforces_cooldown_contributor_quota_and_global_rp
     # 4. Allowed when all limits are clear
     decision_ok = limiter.check_retry(
         db_empty,
-        observation_uuid=OBS_UUID,
         account_uuid=USER_UUID,
         existing_analysis={"startedAt": (now - timedelta(seconds=61)).isoformat()},
         now=now,
@@ -1001,6 +1076,46 @@ def test_retry_endpoint_returns_200_ai_analysis_unavailable_when_provider_fails(
     assert data["disclaimer"] == AI_DISCLAIMER
     assert "errorMessage" not in data
     assert len(db.tables["audit_log"]) == 1
+
+
+def test_retry_endpoint_degrades_gracefully_when_gemini_api_key_is_unconfigured():
+    db = FakeAiDatabase(
+        {
+            "profile": [_consented_profile()],
+            "observation": [_sample_observation(status="pending")],
+            "ai_analysis": [_failed_ai_row()],
+            "audit_log": [],
+        },
+        current_notice_uuid=NOTICE_UUID,
+    )
+
+    def verifier(token: str) -> Session | None:
+        if token == "valid-token":
+            return Session(account_uuid=USER_UUID, access_token=token)
+        return None
+
+    app = create_app(
+        Settings.from_environment({}),
+        verifier=verifier,
+        db=db,
+        storage=FakeStorage(),
+        ai_provider=None,
+        ai_rate_limiter=DatabaseAiRateLimiter(),
+    )
+    resp = app.test_client().post(
+        f"/v1/me/observations/{OBS_UUID}/ai/retry",
+        headers={"Authorization": "Bearer valid-token"},
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["feedback"]["opCode"] == OperationCode.AI_ANALYSIS_UNAVAILABLE.value
+    assert body["data"]["status"] == AiStatus.FAILED.value
+    assert body["data"]["suggestions"] == []
+    assert body["data"]["disclaimer"] == AI_DISCLAIMER
+    assert "errorMessage" not in body["data"]
+    stored = db.tables["ai_analysis"][0]
+    assert stored["errorMessage"] == AiErrorCode.GEMINI_NOT_CONFIGURED.value
+    assert stored["startedAt"] is None
 
 
 def test_run_species_suggestion_excludes_unstripped_photo_and_fails_if_no_text():
