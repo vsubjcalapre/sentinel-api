@@ -37,7 +37,7 @@ def test_openapi_paths_match_registered_v1_routes_and_exclude_legacy_alias():
 
     expected_paths: dict[str, set[str]] = {}
     for rule in app.url_map.iter_rules():
-        if not rule.rule.startswith("/v1/"):
+        if not rule.rule.startswith("/v1/") or rule.rule.startswith("/v1/internal/"):
             continue
         openapi_path = _flask_rule_to_openapi_path(rule.rule)
         methods = {
@@ -56,6 +56,7 @@ def test_openapi_paths_match_registered_v1_routes_and_exclude_legacy_alias():
     assert "/v1/health" in documented_paths
     assert "/v1/openapi.json" in documented_paths
     assert "/api/health" not in documented_paths
+    assert "/v1/internal/retention-purge" not in documented_paths
 
 
 def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():

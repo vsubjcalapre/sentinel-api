@@ -12,5 +12,11 @@
       "src": "/(.*)",
       "dest": "app.py"
     }
+  ],
+  "crons": [
+    {
+      "path": "/v1/internal/retention-purge",
+      "schedule": "0 18 * * *"
+    }
   ]
 }

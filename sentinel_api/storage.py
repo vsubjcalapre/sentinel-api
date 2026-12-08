@@ -34,6 +34,18 @@ class StorageObjectNotFoundError(StorageError):
     """Raised when a requested Storage object does not exist."""
 
 
+def validate_storage_path(path: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise ValueError("invalid storage path")
+    if path.startswith("/") or path.endswith("/") or "\\" in path:
+        raise ValueError("invalid storage path")
+    segments = path.split("/")
+    for segment in segments:
+        if not segment or segment in {".", ".."} or _PATH_SEGMENT.fullmatch(segment) is None:
+            raise ValueError("invalid storage path")
+    return path
+
+
 @dataclass(frozen=True)
 class SignedUploadUrl:
     signed_url: str
@@ -339,12 +351,4 @@ class SupabaseStorage:
 
     @staticmethod
     def _validate_path(path: str) -> str:
-        if not isinstance(path, str) or not path:
-            raise ValueError("invalid storage path")
-        if path.startswith("/") or path.endswith("/") or "\\" in path:
-            raise ValueError("invalid storage path")
-        segments = path.split("/")
-        for segment in segments:
-            if not segment or segment in {".", ".."} or _PATH_SEGMENT.fullmatch(segment) is None:
-                raise ValueError("invalid storage path")
-        return path
+        return validate_storage_path(path)
