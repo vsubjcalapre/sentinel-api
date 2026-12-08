@@ -91,7 +91,7 @@ class SupabaseStorage:
         self.close()
 
     def create_signed_upload_url(self, path: str) -> SignedUploadUrl:
-        clean_path = self._validate_path(path)
+        clean_path = validate_storage_path(path)
         response = self._request(
             "POST",
             f"/storage/v1/object/upload/sign/{self._bucket}/{clean_path}",
@@ -111,7 +111,7 @@ class SupabaseStorage:
         )
 
     def download_object(self, path: str) -> StorageObject:
-        clean_path = self._validate_path(path)
+        clean_path = validate_storage_path(path)
         response = self._request(
             "GET",
             f"/storage/v1/object/{self._bucket}/{clean_path}",
@@ -132,7 +132,7 @@ class SupabaseStorage:
         *,
         content_type: str,
     ) -> None:
-        clean_path = self._validate_path(path)
+        clean_path = validate_storage_path(path)
         if not isinstance(content, (bytes, bytearray)):
             raise ValueError("content must be bytes")
         if len(content) == 0:
@@ -161,7 +161,7 @@ class SupabaseStorage:
         if not paths:
             return []
 
-        clean_paths = [self._validate_path(path) for path in paths]
+        clean_paths = [validate_storage_path(path) for path in paths]
         response = self._request(
             "DELETE",
             f"/storage/v1/object/{self._bucket}",
@@ -187,7 +187,7 @@ class SupabaseStorage:
         exif_stripped_at: datetime | str | None,
         expires_in: int = DEFAULT_SIGNED_READ_TTL_SECONDS,
     ) -> str:
-        clean_path = self._validate_path(path)
+        clean_path = validate_storage_path(path)
         self._validate_exif_stripped_at(exif_stripped_at)
         self._validate_expires_in(expires_in)
 
@@ -216,7 +216,7 @@ class SupabaseStorage:
         unique_paths: list[str] = []
         seen_paths: set[str] = set()
         for path, exif_stripped_at in items:
-            clean_path = self._validate_path(path)
+            clean_path = validate_storage_path(path)
             self._validate_exif_stripped_at(exif_stripped_at)
             if clean_path not in seen_paths:
                 seen_paths.add(clean_path)
@@ -348,7 +348,3 @@ class SupabaseStorage:
         raise ValueError(
             "cannot issue signed read URL before exif_stripped_at is set"
         )
-
-    @staticmethod
-    def _validate_path(path: str) -> str:
-        return validate_storage_path(path)

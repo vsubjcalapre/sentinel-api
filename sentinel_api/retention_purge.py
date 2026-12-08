@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import hmac
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from sentinel_api.audit import AuditAction, AuditEntityType, record_audit_event
+from sentinel_api.audit import (
+    AuditAction,
+    AuditDatabase,
+    AuditEntityType,
+    record_audit_event,
+)
 from sentinel_api.auth import InvalidBearerToken, extract_bearer_token
 from sentinel_api.config import Settings
 from sentinel_api.storage import (
@@ -21,10 +26,8 @@ class CronSecretNotConfiguredError(Exception):
     """Raised when CRON_SECRET is not configured on the server."""
 
 
-class RetentionPurgeDatabase(Protocol):
+class RetentionPurgeDatabase(AuditDatabase, Protocol):
     def run_retention_purge(self) -> list[str]: ...
-
-    def insert(self, table: str, row: Mapping[str, object]) -> dict[str, object]: ...
 
 
 class RetentionPurgeStorage(Protocol):
