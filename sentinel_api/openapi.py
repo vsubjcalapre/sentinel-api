@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sentinel_api.ai_analysis import AI_ANALYSIS_TYPE_SPECIES, AI_DISCLAIMER
 from sentinel_api.database import MAX_PAGE_SIZE
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.public_exploration import (
@@ -238,6 +239,60 @@ def build_openapi_spec() -> dict[str, object]:
                     },
                 }
             },
+            "/v1/me/observations/{uuid}/ai/retry": {
+                "post": {
+                    "operationId": "retryMyObservationAiAnalysis",
+                    "summary": "Synchronously retry a failed AI Analysis on the Contributor's own Observation",
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": (
+                                "AI Analysis retry completed (AI_ANALYSIS_COMPLETED) or "
+                                "unavailable (AI_ANALYSIS_UNAVAILABLE)."
+                            ),
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/AiAnalysisResponse",
+                                    }
+                                }
+                            },
+                        },
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response("Current Contributor Consent is required."),
+                        "404": _error_response("Observation not found."),
+                        "409": _error_response(
+                            "Observation is in a terminal status or AI Analysis is not failed."
+                        ),
+                        "429": {
+                            "description": "AI Analysis retry rate limit exceeded.",
+                            "headers": {
+                                "Retry-After": {
+                                    "description": "Seconds until the Contributor may retry.",
+                                    "schema": {"type": "integer", "minimum": 1},
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ErrorResponse",
+                                    }
+                                }
+                            },
+                        },
+                        "503": _error_response("Database or authentication service unavailable."),
+                    },
+                }
+            },
         },
         "components": {
             "securitySchemes": {
@@ -347,6 +402,61 @@ def build_openapi_spec() -> dict[str, object]:
                 ),
                 "PublicObservationDetailResponse": _envelope_schema(
                     {"$ref": "#/components/schemas/PublicObservationDetail"}
+                ),
+                "AiSuggestion": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "commonName",
+                        "scientificName",
+                        "confidence",
+                        "rationale",
+                    ],
+                    "properties": {
+                        "commonName": {"type": "string"},
+                        "scientificName": {"type": ["string", "null"]},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "rationale": {"type": "string"},
+                    },
+                },
+                "AiAnalysis": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "id",
+                        "observationId",
+                        "analysisType",
+                        "status",
+                        "provider",
+                        "model",
+                        "disclaimer",
+                        "suggestions",
+                        "updatedAt",
+                    ],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "observationId": {"type": "string", "format": "uuid"},
+                        "analysisType": {
+                            "type": "string",
+                            "enum": [AI_ANALYSIS_TYPE_SPECIES],
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "processing", "completed", "failed"],
+                        },
+                        "provider": {"type": "string"},
+                        "model": {"type": "string"},
+                        "disclaimer": {"type": "string", "const": AI_DISCLAIMER},
+                        "suggestions": {
+                            "type": "array",
+                            "maxItems": 3,
+                            "items": {"$ref": "#/components/schemas/AiSuggestion"},
+                        },
+                        "updatedAt": {"type": ["string", "null"], "format": "date-time"},
+                    },
+                },
+                "AiAnalysisResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/AiAnalysis"}
                 ),
                 "ErrorResponse": _envelope_schema({"type": "null"}),
             },

@@ -5,7 +5,7 @@ from types import MappingProxyType
 
 
 class OperationCode(str, Enum):
-    AI_ANALYSIS_QUEUED = "AI_ANALYSIS_QUEUED"
+    AI_ANALYSIS_COMPLETED = "AI_ANALYSIS_COMPLETED"
     AI_ANALYSIS_UNAVAILABLE = "AI_ANALYSIS_UNAVAILABLE"
     ALREADY_CLAIMED = "ALREADY_CLAIMED"
     AUTH_NOT_CONFIGURED = "AUTH_NOT_CONFIGURED"
@@ -56,7 +56,7 @@ class OperationCode(str, Enum):
 
 OPERATION_MESSAGES = MappingProxyType(
     {
-        OperationCode.AI_ANALYSIS_QUEUED: "AI Analysis queued for retry.",
+        OperationCode.AI_ANALYSIS_COMPLETED: "AI Analysis completed.",
         OperationCode.AI_ANALYSIS_UNAVAILABLE: "AI Analysis is currently unavailable.",
         OperationCode.ALREADY_CLAIMED: "This Observation is already claimed by another Reviewer.",
         OperationCode.AUTH_NOT_CONFIGURED: "Session authentication is not configured.",

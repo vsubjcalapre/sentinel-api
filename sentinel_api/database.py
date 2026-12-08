@@ -159,6 +159,45 @@ class SupabaseDatabase:
             raise DatabaseError("Supabase returned an invalid response")
         return rows[0]
 
+    def upsert(
+        self,
+        table: str,
+        row: Mapping[str, object],
+        *,
+        on_conflict: str | Sequence[str],
+    ) -> dict[str, object]:
+        self._validate_table(table)
+        if not row:
+            raise ValueError("row must not be empty")
+        if isinstance(on_conflict, str):
+            conflict_cols = [col.strip() for col in on_conflict.split(",") if col.strip()]
+        else:
+            conflict_cols = list(on_conflict)
+        if not conflict_cols:
+            raise ValueError("on_conflict must not be empty")
+        db_on_conflict = ",".join(column_to_db(col) for col in conflict_cols)
+        db_row = row_to_db(table, row)
+
+        try:
+            result = (
+                self._get_client()
+                .table(table)
+                .upsert(
+                    db_row,
+                    on_conflict=db_on_conflict,
+                    ignore_duplicates=False,
+                )
+                .execute()
+                .data
+            )
+        except Exception as error:
+            raise DatabaseError("Supabase request failed") from error
+
+        rows = self._translate_rows(table, result)
+        if len(rows) != 1:
+            raise DatabaseError("Supabase returned an invalid response")
+        return rows[0]
+
     def update(
         self,
         table: str,
