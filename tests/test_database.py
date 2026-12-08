@@ -10,6 +10,7 @@ from sentinel_api.config import Settings
 from sentinel_api.database import (
     MAX_BATCH_SIZE,
     MAX_PAGE_SIZE,
+    ConsentRejectedByDatabaseError,
     DatabaseError,
     OwnershipConflictError,
     QueryFilter,
@@ -473,3 +474,53 @@ def test_upsert_validates_inputs_and_wraps_errors():
             {"observationUuid": "obs-1", "analysisType": "species_suggestion"},
             on_conflict=("observationUuid", "analysisType"),
         )
+
+
+_CONSENT_TRIGGER_ERROR = {
+    "code": "42501",
+    "message": "Consent to the current Privacy Notice is required",
+    "details": None,
+    "hint": None,
+}
+
+
+def _consent_trigger_handler(request: httpx.Request) -> httpx.Response:
+    # upsert_batch checks ownership with a GET before it writes.
+    if request.method == "GET":
+        return httpx.Response(200, json=[], request=request)
+    return httpx.Response(403, json=_CONSENT_TRIGGER_ERROR, request=request)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda db: db.insert("observation", {"uuid": "obs-1"}),
+        lambda db: db.upsert("observation", {"uuid": "obs-1"}, on_conflict="uuid"),
+        lambda db: db.update("observation", {"description": "x"}, filters={"uuid": "obs-1"}),
+        lambda db: db.upsert_batch("observation", [{"uuid": "obs-1"}], account_uuid="acct-1"),
+        lambda db: db.has_current_consent("acct-1"),
+    ],
+    ids=["insert", "upsert", "update", "upsert_batch", "rpc"],
+)
+def test_consent_trigger_refusal_raises_consent_rejected_error(call):
+    db = make_db(_consent_trigger_handler)
+
+    with pytest.raises(ConsentRejectedByDatabaseError):
+        call(db)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": "42501", "message": "permission denied for table observation"},
+        {"code": "23514", "message": "Consent to the current Privacy Notice is required"},
+        {"code": "PGRST301", "message": "JWT expired"},
+    ],
+)
+def test_other_database_errors_are_not_treated_as_consent_refusals(error):
+    db = make_db(lambda req: httpx.Response(403, json=error, request=req))
+
+    with pytest.raises(DatabaseError) as raised:
+        db.insert("observation", {"uuid": "obs-1"})
+
+    assert not isinstance(raised.value, ConsentRejectedByDatabaseError)

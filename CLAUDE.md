@@ -53,6 +53,10 @@ Adapters validate their required variables at construction time via
 - `GEMINI_API_KEY`: Gemini API key used for server-side **AI Analysis**.
 - `CRON_SECRET`: shared secret authenticating scheduled **Retention Purge**
   requests.
+- `PUBLIC_WEB_BASE_URL`: optional HTTP(S) base URL of the public web app (no
+  path). When set, `GET /v1/privacy-notice` turns a stored relative notice
+  `url` (such as `/privacy`) into an absolute URL; when unset, the `url` is
+  returned as stored.
 - `PORT`: optional local development port (default `5000`).
 
 ## Service-role & secret handling (ADR-0001)
@@ -87,6 +91,22 @@ Adapters validate their required variables at construction time via
 - Never issue signed read URLs (`SupabaseStorage.create_signed_read_url`) for
   media whose `exif_stripped_at` is `NULL`. Unattached uploads are never
   readable via signed URLs and are removed by the 24-hour **Retention Purge**.
+
+## Contributor Consent & profile (issue #6)
+
+- `GET /v1/privacy-notice` is public. `GET /v1/me`, `PATCH /v1/me`, and
+  `POST /v1/me/consent` need a session but never current **Contributor
+  Consent**, so a user can always read their profile, give or renew Consent,
+  and correct their display name or **Attribution Preference**.
+- Every other write route (submit, sync, uploads, AI retry) must use
+  `@require_current_consent`.
+- `POST /v1/me/consent` saves the notice, consent time, and license time in one
+  `UPDATE` of the caller's `profile` row (`profile_consent_complete_chk`). The
+  server sets both times; clients never send them.
+- Missing or outdated Consent is always 403 `CONSENT_REQUIRED`, which clients
+  must not retry. The database consent trigger (SQLSTATE 42501 with its
+  Consent message) surfaces as `ConsentRejectedByDatabaseError`, which maps to
+  the same 403; any other 42501 stays a 503.
 
 ## API rules
 

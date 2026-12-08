@@ -104,3 +104,26 @@ def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
         assert "exactLocation" not in props
         assert "createdBy" not in props
         assert "aiAnalysis" not in props
+
+
+def test_openapi_documents_profile_and_consent_contract():
+    document = create_app(Settings.from_environment({})).test_client().get("/v1/openapi.json").get_json()
+    schemas = document["components"]["schemas"]
+
+    assert schemas["UserProfile"]["required"] == [
+        "displayName",
+        "role",
+        "attributionPreference",
+        "consentPolicyVersion",
+        "consentRecordedAt",
+        "consentCurrent",
+    ]
+    assert schemas["AttributionPreference"]["enum"] == ["display_name", "anonymous"]
+    consent_fields = set(schemas["ConsentRequest"]["properties"])
+    assert "consentGivenAt" not in consent_fields
+    assert "licenseAcceptedAt" not in consent_fields
+    assert document["paths"]["/v1/privacy-notice"]["get"]["security"] == []
+    assert "503" in document["paths"]["/v1/privacy-notice"]["get"]["responses"]
+    assert "409" in document["paths"]["/v1/me/consent"]["post"]["responses"]
+    retry_403 = document["paths"]["/v1/me/observations/{uuid}/ai/retry"]["post"]["responses"]["403"]
+    assert "Not retryable" in retry_403["description"]

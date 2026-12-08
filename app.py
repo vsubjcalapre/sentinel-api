@@ -25,6 +25,16 @@ from sentinel_api.errors import register_error_handlers
 from sentinel_api.jwt_verifier import SessionVerifier
 from sentinel_api.openapi import build_openapi_spec
 from sentinel_api.operation_codes import OperationCode
+from sentinel_api.profile import (
+    ConsentNoticeOutdatedError,
+    PrivacyNoticeUnavailableError,
+    get_current_privacy_notice,
+    parse_consent_request,
+    parse_profile_update,
+    record_consent,
+    update_profile,
+    user_profile_for,
+)
 from sentinel_api.public_exploration import (
     DEFAULT_OBSERVATIONS_LIMIT,
     DEFAULT_TAXA_LIMIT,
@@ -166,6 +176,45 @@ def create_app(
         if detail is None:
             return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
         return make_envelope(detail, OperationCode.OBSERVATION_OK)
+
+    @v1.get("/privacy-notice")
+    def v1_get_privacy_notice():
+        try:
+            notice = get_current_privacy_notice(
+                get_database(),
+                public_web_base_url=app_settings.public_web_base_url,
+            )
+        except PrivacyNoticeUnavailableError:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        return make_envelope(notice, OperationCode.PRIVACY_NOTICE_OK)
+
+    # Profile and Consent routes need a session but never current Consent:
+    # a Contributor must be able to read their profile, give or renew Consent,
+    # and correct their display name or attribution at any time.
+    # GET and PATCH share one rule so CORS preflight advertises both methods.
+    @v1.route("/me", methods=["GET", "PATCH"])
+    @require_auth
+    def v1_me():
+        if request.method == "PATCH":
+            values = parse_profile_update(request.get_json(silent=True))
+            profile = update_profile(get_database(), current_user(), values)
+            return make_envelope(profile, OperationCode.PROFILE_UPDATED)
+        return make_envelope(
+            user_profile_for(get_database(), current_user()),
+            OperationCode.PROFILE_OK,
+        )
+
+    @v1.post("/me/consent")
+    @require_auth
+    def v1_record_my_consent():
+        consent = parse_consent_request(request.get_json(silent=True))
+        try:
+            profile = record_consent(get_database(), current_user(), consent)
+        except PrivacyNoticeUnavailableError:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        except ConsentNoticeOutdatedError:
+            return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
+        return make_envelope(profile, OperationCode.CONSENT_RECORDED)
 
     @v1.post("/me/observations/<uuid>/ai/retry")
     @require_auth

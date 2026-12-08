@@ -175,6 +175,7 @@ class Settings:
     storage_bucket: str | None = None
     gemini_api_key: str | None = field(default=None, repr=False)
     cron_secret: str | None = field(default=None, repr=False)
+    public_web_base_url: str | None = None
 
     @property
     def effective_supabase_jwks_url(self) -> str | None:
@@ -312,5 +313,10 @@ class Settings:
             cron_secret=_parse_optional_secret(
                 source.get("CRON_SECRET"),
                 name="CRON_SECRET",
+            ),
+            public_web_base_url=_parse_optional_url(
+                source.get("PUBLIC_WEB_BASE_URL"),
+                name="PUBLIC_WEB_BASE_URL",
+                allow_path=False,
             ),
         )
