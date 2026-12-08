@@ -18,6 +18,10 @@ _Avoid_: Consent (unqualified), cookie consent
 The versioned RA 10173 disclosure describing how BioMap Leyte collects, retains, and protects personal data.
 _Avoid_: Terms, policy (unqualified)
 
+**Attribution Preference**:
+How a Contributor's approved observations are credited publicly: `display_name` (their display name) or `anonymous` ("Anonymous Contributor"). Stored as `profile.public_attribution_enabled`.
+_Avoid_: Privacy setting, visibility
+
 ### People & Roles
 
 **Public Visitor**:

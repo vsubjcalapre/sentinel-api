@@ -3,6 +3,7 @@ from __future__ import annotations
 from sentinel_api.ai_analysis import AI_ANALYSIS_TYPE_SPECIES, AI_DISCLAIMER
 from sentinel_api.database import MAX_PAGE_SIZE
 from sentinel_api.operation_codes import OperationCode
+from sentinel_api.profile import DISPLAY_NAME_MAX_LENGTH, AttributionPreference
 from sentinel_api.public_exploration import (
     DEFAULT_OBSERVATIONS_LIMIT,
     DEFAULT_TAXA_LIMIT,
@@ -13,7 +14,7 @@ from sentinel_api.translation import WILDLIFE_CATEGORIES
 
 OPENAPI_VERSION = "3.1.0"
 API_TITLE = "BioMap Leyte API"
-API_VERSION = "1.1.0"
+API_VERSION = "1.2.0"
 
 
 def _envelope_schema(data_schema: dict[str, object]) -> dict[str, object]:
@@ -39,6 +40,42 @@ def _error_response(description: str) -> dict[str, object]:
             }
         },
     }
+
+
+_CONSENT_REQUIRED_DESCRIPTION = (
+    "Current Contributor Consent is required (CONSENT_REQUIRED). Not retryable: "
+    "show the consent screen, record Consent with POST /v1/me/consent, then retry."
+)
+
+
+def _json_body(schema_ref: str) -> dict[str, object]:
+    return {
+        "required": True,
+        "content": {
+            "application/json": {
+                "schema": {"$ref": schema_ref},
+            }
+        },
+    }
+
+
+def _ok_response(description: str, schema_ref: str) -> dict[str, object]:
+    return {
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": {"$ref": schema_ref},
+            }
+        },
+    }
+
+
+_DISPLAY_NAME_SCHEMA: dict[str, object] = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": DISPLAY_NAME_MAX_LENGTH,
+    "description": "Trimmed; control characters are refused.",
+}
 
 
 def _pagination_parameters(default_limit: int) -> list[dict[str, object]]:
@@ -239,6 +276,91 @@ def build_openapi_spec() -> dict[str, object]:
                     },
                 }
             },
+            "/v1/privacy-notice": {
+                "get": {
+                    "operationId": "getPrivacyNotice",
+                    "summary": "Get the Privacy Notice currently in effect",
+                    "tags": ["Public"],
+                    "security": [],
+                    "responses": {
+                        "200": _ok_response(
+                            "Current Privacy Notice (PRIVACY_NOTICE_OK).",
+                            "#/components/schemas/PrivacyNoticeResponse",
+                        ),
+                        "503": _error_response(
+                            "No Privacy Notice is in effect, or the database is unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/me": {
+                "get": {
+                    "operationId": "getMyProfile",
+                    "summary": "Get the signed-in user's profile and Consent state",
+                    "description": "Does not require current Contributor Consent.",
+                    "tags": ["Profile"],
+                    "security": [{"BearerAuth": []}],
+                    "responses": {
+                        "200": _ok_response(
+                            "Profile retrieved (PROFILE_OK).",
+                            "#/components/schemas/UserProfileResponse",
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "503": _error_response("Database or authentication service unavailable."),
+                    },
+                },
+                "patch": {
+                    "operationId": "updateMyProfile",
+                    "summary": "Change the display name or attribution preference",
+                    "description": (
+                        "Does not require current Contributor Consent, so a user can "
+                        "always correct their name or become anonymous. Writes an "
+                        "Audit Log entry."
+                    ),
+                    "tags": ["Profile"],
+                    "security": [{"BearerAuth": []}],
+                    "requestBody": _json_body("#/components/schemas/ProfileUpdateRequest"),
+                    "responses": {
+                        "200": _ok_response(
+                            "Profile updated (PROFILE_UPDATED).",
+                            "#/components/schemas/UserProfileResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "503": _error_response("Database or authentication service unavailable."),
+                    },
+                },
+            },
+            "/v1/me/consent": {
+                "post": {
+                    "operationId": "recordMyConsent",
+                    "summary": "Give or renew Contributor Consent",
+                    "description": (
+                        "Records Consent to the current Privacy Notice and the "
+                        "CC BY-NC 4.0 license, with the display name and attribution "
+                        "preference, in one update. The server sets the consent and "
+                        "license acceptance times. Writes an Audit Log entry."
+                    ),
+                    "tags": ["Profile"],
+                    "security": [{"BearerAuth": []}],
+                    "requestBody": _json_body("#/components/schemas/ConsentRequest"),
+                    "responses": {
+                        "200": _ok_response(
+                            "Contributor Consent recorded (CONSENT_RECORDED).",
+                            "#/components/schemas/UserProfileResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "409": _error_response(
+                            "privacyNoticeUuid is not the current Privacy Notice; "
+                            "fetch GET /v1/privacy-notice again (CONFLICT)."
+                        ),
+                        "503": _error_response(
+                            "No Privacy Notice is in effect, or a service is unavailable."
+                        ),
+                    },
+                }
+            },
             "/v1/me/observations/{uuid}/ai/retry": {
                 "post": {
                     "operationId": "retryMyObservationAiAnalysis",
@@ -268,7 +390,7 @@ def build_openapi_spec() -> dict[str, object]:
                             },
                         },
                         "401": _error_response("Authentication is required."),
-                        "403": _error_response("Current Contributor Consent is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
                         "404": _error_response("Observation not found."),
                         "409": _error_response(
                             "Observation is in a terminal status or AI Analysis is not failed."
@@ -458,6 +580,106 @@ def build_openapi_spec() -> dict[str, object]:
                 "AiAnalysisResponse": _envelope_schema(
                     {"$ref": "#/components/schemas/AiAnalysis"}
                 ),
+                "PrivacyNotice": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["uuid", "version", "url", "effectiveAt"],
+                    "properties": {
+                        "uuid": {"type": "string", "format": "uuid"},
+                        "version": {"type": "string"},
+                        "url": {
+                            "type": "string",
+                            "description": (
+                                "Absolute when PUBLIC_WEB_BASE_URL is set; otherwise "
+                                "as stored, which may be a relative path."
+                            ),
+                        },
+                        "effectiveAt": {"type": "string", "format": "date-time"},
+                    },
+                },
+                "PrivacyNoticeResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/PrivacyNotice"}
+                ),
+                "AttributionPreference": {
+                    "type": "string",
+                    "enum": [preference.value for preference in AttributionPreference],
+                },
+                "UserProfile": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "displayName",
+                        "role",
+                        "attributionPreference",
+                        "consentPolicyVersion",
+                        "consentRecordedAt",
+                        "consentCurrent",
+                    ],
+                    "properties": {
+                        "displayName": {"type": "string"},
+                        "role": {
+                            "type": "string",
+                            "enum": ["contributor", "reviewer", "administrator"],
+                        },
+                        "attributionPreference": {
+                            "$ref": "#/components/schemas/AttributionPreference",
+                        },
+                        "consentPolicyVersion": {
+                            "type": ["string", "null"],
+                            "description": "Version of the Privacy Notice the user accepted.",
+                        },
+                        "consentRecordedAt": {
+                            "type": ["string", "null"],
+                            "format": "date-time",
+                        },
+                        "consentCurrent": {
+                            "type": "boolean",
+                            "description": (
+                                "True when the accepted version is the one now in "
+                                "effect. When false, write routes return 403 "
+                                "CONSENT_REQUIRED until Consent is renewed."
+                            ),
+                        },
+                    },
+                },
+                "UserProfileResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/UserProfile"}
+                ),
+                "ProfileUpdateRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "minProperties": 1,
+                    "properties": {
+                        "displayName": dict(_DISPLAY_NAME_SCHEMA),
+                        "attributionPreference": {
+                            "$ref": "#/components/schemas/AttributionPreference",
+                        },
+                    },
+                },
+                "ConsentRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "privacyNoticeUuid",
+                        "acceptPrivacyNotice",
+                        "acceptLicense",
+                        "displayName",
+                        "attributionPreference",
+                    ],
+                    "properties": {
+                        "privacyNoticeUuid": {"type": "string", "format": "uuid"},
+                        "acceptPrivacyNotice": {"type": "boolean", "const": True},
+                        "acceptLicense": {
+                            "type": "boolean",
+                            "const": True,
+                            "description": "Acceptance of the CC BY-NC 4.0 license.",
+                        },
+                        "displayName": dict(_DISPLAY_NAME_SCHEMA),
+                        "attributionPreference": {
+                            "$ref": "#/components/schemas/AttributionPreference",
+                        },
+                    },
+                },
                 "ErrorResponse": _envelope_schema({"type": "null"}),
             },
         },

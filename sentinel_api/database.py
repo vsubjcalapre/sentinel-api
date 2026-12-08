@@ -7,6 +7,7 @@ from datetime import date, datetime
 from typing import Any, Literal
 
 import httpx
+from postgrest.exceptions import APIError
 from supabase import Client
 
 from sentinel_api.config import Settings
@@ -41,8 +42,38 @@ class DatabaseError(Exception):
     """Raised when the Supabase Database API cannot complete a request."""
 
 
+class ConsentRejectedByDatabaseError(DatabaseError):
+    """Raised when the database consent trigger refuses a write.
+
+    The schema's ``require_contributor_consent`` trigger raises SQLSTATE 42501
+    when a Contributor has no Consent to the current Privacy Notice. This is a
+    client state problem, not an outage: callers must ask for renewed Consent
+    instead of retrying.
+    """
+
+
 class OwnershipConflictError(Exception):
     """Raised when an idempotent write targets a row not owned by the caller."""
+
+
+# SQLSTATE and message raised by `require_contributor_consent()` in
+# sentinel-specs/development/migration/v1.0.0.sql. Both must match, so a real
+# privilege misconfiguration (also 42501) still surfaces as an outage.
+CONSENT_REJECTED_SQLSTATE = "42501"
+CONSENT_REJECTED_MESSAGE = "Consent to the current Privacy Notice is required"
+
+
+def _database_error(error: Exception) -> DatabaseError:
+    if (
+        isinstance(error, APIError)
+        and error.code == CONSENT_REJECTED_SQLSTATE
+        and isinstance(error.message, str)
+        and error.message.startswith(CONSENT_REJECTED_MESSAGE)
+    ):
+        return ConsentRejectedByDatabaseError(
+            "Contributor Consent was rejected by the database"
+        )
+    return DatabaseError("Supabase request failed")
 
 
 @dataclass(frozen=True)
@@ -107,7 +138,7 @@ class SupabaseDatabase:
                 query = query.order(order_column, desc=is_desc)
             result = query.range(offset, offset + limit - 1).execute().data
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         return self._translate_rows(table, result)
 
@@ -152,7 +183,7 @@ class SupabaseDatabase:
         try:
             result = self._get_client().table(table).insert(db_row).execute().data
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         rows = self._translate_rows(table, result)
         if len(rows) != 1:
@@ -191,7 +222,7 @@ class SupabaseDatabase:
                 .data
             )
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         rows = self._translate_rows(table, result)
         if len(rows) != 1:
@@ -219,7 +250,7 @@ class SupabaseDatabase:
             query = self._apply_filters(query, normalized_filters)
             result = query.execute().data
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         return self._translate_rows(table, result)
 
@@ -264,7 +295,7 @@ class SupabaseDatabase:
                 .data
             )
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         existing_rows = self._validate_row_list(existing_data)
 
@@ -289,7 +320,7 @@ class SupabaseDatabase:
                 .data
             )
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
         persisted_by_uuid: dict[str, dict[str, object]] = {}
         for translated in self._translate_rows(table, upserted):
@@ -360,7 +391,7 @@ class SupabaseDatabase:
         try:
             return self._get_client().rpc(fn_name, dict(params)).execute().data
         except Exception as error:
-            raise DatabaseError("Supabase request failed") from error
+            raise _database_error(error) from error
 
     @staticmethod
     def _build_select(columns: Sequence[str] | None) -> str:

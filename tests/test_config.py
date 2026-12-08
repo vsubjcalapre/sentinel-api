@@ -239,3 +239,19 @@ def test_direct_settings_construction_is_validated_by_require_methods():
 
     with pytest.raises(ValueError, match="CRON_SECRET"):
         Settings(cron_secret="has space").require_cron()
+
+
+def test_public_web_base_url_is_optional_and_normalized():
+    assert Settings.from_environment({}).public_web_base_url is None
+    assert Settings.from_environment({"PUBLIC_WEB_BASE_URL": "  "}).public_web_base_url is None
+    settings = Settings.from_environment({"PUBLIC_WEB_BASE_URL": "https://biomap.example/"})
+    assert settings.public_web_base_url == "https://biomap.example"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["biomap.example", "ftp://biomap.example", "https://biomap.example/app", "https://u:p@biomap.example"],
+)
+def test_public_web_base_url_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="PUBLIC_WEB_BASE_URL"):
+        Settings.from_environment({"PUBLIC_WEB_BASE_URL": value})

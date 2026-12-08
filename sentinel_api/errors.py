@@ -10,7 +10,11 @@ from sentinel_api.auth import (
     MissingBearerToken,
     SessionAuthenticationNotConfigured,
 )
-from sentinel_api.database import DatabaseError, OwnershipConflictError
+from sentinel_api.database import (
+    ConsentRejectedByDatabaseError,
+    DatabaseError,
+    OwnershipConflictError,
+)
 from sentinel_api.envelope import make_envelope
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.storage import StorageError
@@ -35,7 +39,11 @@ def register_error_handlers(app: Flask) -> None:
     def handle_forbidden(_error):
         return jsonify(make_envelope(None, OperationCode.FORBIDDEN)), 403
 
+    # ConsentRejectedByDatabaseError subclasses DatabaseError; Flask picks the
+    # most specific handler, so a consent trigger refusal is a non-retryable
+    # 403 instead of a 503 that clients would retry forever.
     @app.errorhandler(ConsentRequiredError)
+    @app.errorhandler(ConsentRejectedByDatabaseError)
     def handle_consent_required(_error):
         return jsonify(make_envelope(None, OperationCode.CONSENT_REQUIRED)), 403
 
