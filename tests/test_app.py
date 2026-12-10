@@ -96,6 +96,26 @@ def test_not_found_response_uses_envelope():
     assert response.get_json()["feedback"]["opCode"] == OperationCode.NOT_FOUND.value
 
 
+def test_contributor_observation_routes_require_authentication():
+    client = make_app().test_client()
+    requests = (
+        ("get", "/v1/me/observations"),
+        ("get", "/v1/me/observations/11111111-1111-4111-8111-111111111111"),
+        ("post", "/v1/uploads"),
+        ("post", "/v1/observations"),
+        ("patch", "/v1/me/observations/11111111-1111-4111-8111-111111111111"),
+        ("post", "/v1/observations/11111111-1111-4111-8111-111111111111/withdraw"),
+    )
+
+    for method, path in requests:
+        response = getattr(client, method)(path)
+
+        assert response.status_code == 401
+        assert response.get_json()["feedback"]["opCode"] == (
+            OperationCode.AUTH_REQUIRED.value
+        )
+
+
 def test_unexpected_error_is_logged_but_not_exposed(caplog):
     app = make_app()
 

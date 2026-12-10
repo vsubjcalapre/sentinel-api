@@ -106,6 +106,49 @@ def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
         assert "aiAnalysis" not in props
 
 
+def test_openapi_documents_contributor_observation_lifecycle_contract():
+    document = create_app(Settings.from_environment({})).test_client().get(
+        "/v1/openapi.json"
+    ).get_json()
+    paths = document["paths"]
+    schemas = document["components"]["schemas"]
+
+    assert {
+        "/v1/uploads",
+        "/v1/me/observations",
+        "/v1/me/observations/{uuid}",
+        "/v1/observations/{uuid}/withdraw",
+    }.issubset(paths)
+    assert {"post"} <= set(paths["/v1/observations"])
+    assert {"get", "patch"} <= set(paths["/v1/me/observations/{uuid}"])
+    assert {"get", "patch"} <= set(paths["/v1/observations/{uuid}"])
+
+    for schema_name in (
+        "ExactLocation",
+        "UploadSignedUrlRequest",
+        "UploadSignedUrlResponse",
+        "CreateObservationRequest",
+        "UpdateObservationRequest",
+        "ContributorObservation",
+        "ContributorObservationResponse",
+        "ContributorObservationListResponse",
+        "ObservationWithdrawalResponse",
+    ):
+        assert schema_name in schemas
+
+    submit = paths["/v1/observations"]["post"]
+    assert submit["security"] == [{"BearerAuth": []}]
+    assert "403" in submit["responses"]
+    assert "clientUuid" in schemas["CreateObservationRequest"]["properties"]
+    own_observation = schemas["ContributorObservation"]["properties"]
+    assert "exactLocation" in own_observation
+    assert "aiAnalysis" in own_observation
+    assert "exactLocation" not in schemas["PublicObservation"]["properties"]
+
+    legacy_patch = paths["/v1/observations/{uuid}"]["patch"]
+    assert "Compatibility alias" in legacy_patch["description"]
+
+
 def test_openapi_documents_profile_and_consent_contract():
     document = create_app(Settings.from_environment({})).test_client().get("/v1/openapi.json").get_json()
     schemas = document["components"]["schemas"]
