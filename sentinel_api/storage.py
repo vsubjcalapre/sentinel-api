@@ -34,6 +34,10 @@ class StorageObjectNotFoundError(StorageError):
     """Raised when a requested Storage object does not exist."""
 
 
+class StorageObjectTooLargeError(StorageError):
+    """Raised when a downloaded Storage object exceeds ``MAX_OBJECT_BYTES``."""
+
+
 def validate_storage_path(path: str) -> str:
     if not isinstance(path, str) or not path:
         raise ValueError("invalid storage path")
@@ -119,7 +123,7 @@ class SupabaseStorage:
         self._raise_for_status(response, allow_not_found=True)
         content = response.content
         if len(content) > MAX_OBJECT_BYTES:
-            raise StorageError("Storage object exceeds maximum allowed size")
+            raise StorageObjectTooLargeError("Storage object exceeds maximum allowed size")
         return StorageObject(
             content=content,
             content_type=response.headers.get("content-type"),
@@ -276,7 +280,9 @@ class SupabaseStorage:
                 content=content,
             )
         except ResponseTooLargeError as error:
-            raise StorageError("Storage object exceeds maximum allowed size") from error
+            raise StorageObjectTooLargeError(
+                "Storage object exceeds maximum allowed size"
+            ) from error
         except Exception as error:
             raise StorageError("Supabase Storage request failed") from error
 

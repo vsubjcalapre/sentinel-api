@@ -18,6 +18,7 @@ class AuditAction(str, Enum):
     PROFILE_UPDATED = "profile.updated"
     CONSENT_RECORDED = "consent.recorded"
     UPLOAD_URL_ISSUED = "upload.url_issued"
+    MEDIA_EXIF_STRIPPED = "media.exif_stripped"
     OBSERVATION_SUBMITTED = "observation.submitted"
     OBSERVATION_UPDATED = "observation.updated"
     OBSERVATION_WITHDRAWN = "observation.withdrawn"

@@ -23,6 +23,15 @@ from sentinel_api.database import SupabaseDatabase
 from sentinel_api.envelope import make_envelope
 from sentinel_api.errors import register_error_handlers
 from sentinel_api.jwt_verifier import SessionVerifier
+from sentinel_api.media import (
+    MediaNotFoundError,
+    MediaNotUploadedError,
+    MediaTooLargeError,
+    UnsupportedMediaTypeError,
+    issue_upload,
+    parse_upload_request,
+    process_uploaded_media,
+)
 from sentinel_api.openapi import build_openapi_spec
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.profile import (
@@ -215,6 +224,47 @@ def create_app(
         except ConsentNoticeOutdatedError:
             return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
         return make_envelope(profile, OperationCode.CONSENT_RECORDED)
+
+    # Photo uploads (ADR-0002): issue a signed upload URL, then strip the
+    # uploaded photo's metadata once the client reports the upload complete.
+    @v1.post("/uploads")
+    @require_auth
+    @require_current_consent
+    def v1_create_upload():
+        try:
+            upload_request = parse_upload_request(request.get_json(silent=True))
+        except UnsupportedMediaTypeError:
+            return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
+        except MediaTooLargeError:
+            return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
+        upload = issue_upload(
+            get_database(),
+            get_storage(),
+            current_user(),
+            upload_request,
+        )
+        return jsonify(make_envelope(upload, OperationCode.UPLOAD_URL_ISSUED)), 201
+
+    @v1.post("/uploads/<uuid>/complete")
+    @require_auth
+    @require_current_consent
+    def v1_complete_upload(uuid: str):
+        try:
+            media = process_uploaded_media(
+                get_database(),
+                get_storage(),
+                uuid,
+                current_user().account_uuid,
+            )
+        except MediaNotFoundError:
+            return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
+        except MediaNotUploadedError:
+            return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
+        except UnsupportedMediaTypeError:
+            return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
+        except MediaTooLargeError:
+            return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
+        return make_envelope(media, OperationCode.UPLOAD_COMPLETED)
 
     @v1.post("/me/observations/<uuid>/ai/retry")
     @require_auth
