@@ -84,10 +84,21 @@ Adapters validate their required variables at construction time via
   Storage bucket via short-lived signed upload URLs issued by `POST /v1/uploads`
   (`SupabaseStorage.create_signed_upload_url`), avoiding Vercel's 4.5 MB
   serverless request body limit.
-- When a photo is finalized or attached to an **Observation**, `sentinel-api`
-  downloads the object, strips EXIF/GPS metadata on the server, overwrites the
-  stored object (`SupabaseStorage.overwrite_object`), and stamps
-  `observation_media.exif_stripped_at`.
+- `POST /v1/uploads` (`{fileType, fileSize}` → 201 `{mediaId, uploadUrl,
+  storagePath, expiresAt}`) inserts the unattached `observation_media` row
+  *before* signing, uses `storage_path = observations/<media uuid>` (never the
+  account ID), and never enables upsert on the signed upload URL, so a reused
+  token cannot overwrite a stripped photo. `expiresAt` is read from the
+  upload token's `exp` claim, falling back to issue time + 2 hours.
+- `POST /v1/uploads/{uuid}/complete` (uploader only, idempotent) runs
+  `process_uploaded_media` in `sentinel_api/media.py`: it downloads the
+  object, checks its real type and size from the bytes, re-encodes it with
+  Pillow without any metadata (EXIF, GPS, XMP, ICC, PNG text), bakes in EXIF
+  orientation, shrinks the long edge to at most 4096 px (never enlarges),
+  overwrites the object (`SupabaseStorage.overwrite_object`), and
+  only then stamps `observation_media.exif_stripped_at` and the real
+  `file_size`. Refused files (413/415) are deleted from Storage. Observation
+  attach reuses the same function.
 - Never issue signed read URLs (`SupabaseStorage.create_signed_read_url`) for
   media whose `exif_stripped_at` is `NULL`. Unattached uploads are never
   readable via signed URLs and are removed by the 24-hour **Retention Purge**.

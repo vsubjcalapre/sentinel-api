@@ -50,6 +50,7 @@ class OperationCode(str, Enum):
     TAXA_LISTED = "TAXA_LISTED"
     TAXON_REQUIRED = "TAXON_REQUIRED"
     UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"
+    UPLOAD_COMPLETED = "UPLOAD_COMPLETED"
     UPLOAD_URL_ISSUED = "UPLOAD_URL_ISSUED"
     VALIDATION_ERROR = "VALIDATION_ERROR"
 
@@ -103,6 +104,7 @@ OPERATION_MESSAGES = MappingProxyType(
         OperationCode.TAXA_LISTED: "Taxa retrieved.",
         OperationCode.TAXON_REQUIRED: "A confirmed Taxon is required to approve an Observation.",
         OperationCode.UNSUPPORTED_MEDIA_TYPE: "This media file type is not supported.",
+        OperationCode.UPLOAD_COMPLETED: "Photo processed and ready to attach.",
         OperationCode.UPLOAD_URL_ISSUED: "Signed photo upload URL issued.",
         OperationCode.VALIDATION_ERROR: "One or more request fields are invalid.",
     }
