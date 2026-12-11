@@ -167,6 +167,12 @@ def test_openapi_documents_profile_and_consent_contract():
     assert "licenseAcceptedAt" not in consent_fields
     assert document["paths"]["/v1/privacy-notice"]["get"]["security"] == []
     assert "503" in document["paths"]["/v1/privacy-notice"]["get"]["responses"]
+    privacy_alias = document["paths"]["/v1/privacy-notice/current"]["get"]
+    assert privacy_alias["security"] == []
+    assert privacy_alias["description"] == (
+        "Compatibility alias for GET /v1/privacy-notice."
+    )
+    assert "503" in privacy_alias["responses"]
     assert "409" in document["paths"]["/v1/me/consent"]["post"]["responses"]
     retry_403 = document["paths"]["/v1/me/observations/{uuid}/ai/retry"]["post"]["responses"]["403"]
     assert "Not retryable" in retry_403["description"]
@@ -189,3 +195,5 @@ def test_openapi_documents_photo_upload_contract():
     assert schemas["MediaFileType"]["enum"] == ["image/jpeg", "image/png", "image/webp"]
     assert schemas["UploadTicket"]["required"] == ["mediaId", "uploadUrl", "storagePath", "expiresAt"]
     assert OperationCode.UPLOAD_COMPLETED.value in schemas["OperationCode"]["enum"]
+    assert "cannot be overwritten" in create["description"]
+    assert "inherently single-use" in create["description"]

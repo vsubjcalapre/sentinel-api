@@ -319,6 +319,7 @@ def create_app(
         )
         return make_envelope(result, OperationCode.OBSERVATION_WITHDRAWN)
 
+    @v1.get("/privacy-notice/current")
     @v1.get("/privacy-notice")
     def v1_get_privacy_notice():
         try:

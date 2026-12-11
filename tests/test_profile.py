@@ -181,6 +181,16 @@ def test_privacy_notice_is_public_and_returns_the_notice_in_effect():
     }
 
 
+def test_privacy_notice_current_alias_matches_the_canonical_route():
+    client, _ = _make_app()
+
+    canonical = client.get("/v1/privacy-notice")
+    compatibility_alias = client.get("/v1/privacy-notice/current")
+
+    assert compatibility_alias.status_code == canonical.status_code == 200
+    assert compatibility_alias.get_json() == canonical.get_json()
+
+
 def test_privacy_notice_url_is_absolute_when_public_web_base_url_is_set():
     settings = Settings.from_environment({"PUBLIC_WEB_BASE_URL": "https://biomap.example/"})
     client, _ = _make_app(settings=settings)

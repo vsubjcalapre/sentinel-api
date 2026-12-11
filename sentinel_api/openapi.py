@@ -499,6 +499,24 @@ def build_openapi_spec() -> dict[str, object]:
                     },
                 }
             },
+            "/v1/privacy-notice/current": {
+                "get": {
+                    "operationId": "getCurrentPrivacyNotice",
+                    "summary": "Get the current Privacy Notice (web compatibility alias)",
+                    "description": "Compatibility alias for GET /v1/privacy-notice.",
+                    "tags": ["Public"],
+                    "security": [],
+                    "responses": {
+                        "200": _ok_response(
+                            "Current Privacy Notice (PRIVACY_NOTICE_OK).",
+                            "#/components/schemas/PrivacyNoticeResponse",
+                        ),
+                        "503": _error_response(
+                            "No Privacy Notice is in effect, or the database is unavailable."
+                        ),
+                    },
+                }
+            },
             "/v1/me": {
                 "get": {
                     "operationId": "getMyProfile",
@@ -576,8 +594,10 @@ def build_openapi_spec() -> dict[str, object]:
                         "signed URL. Upload the photo bytes with PUT to uploadUrl, "
                         "sending the same Content-Type as fileType, before expiresAt. "
                         "Then call POST /v1/uploads/{uuid}/complete before adding "
-                        "mediaIds to an Observation. The URL uploads once and cannot "
-                        "overwrite. Uploads never attached to an "
+                        "mediaIds to an Observation. The signed URL is created without "
+                        "upsert, so an existing object at that path cannot be overwritten. "
+                        "This does not make the token inherently single-use or revocable. "
+                        "Uploads never attached to an "
                         "Observation are deleted after 24 hours. Writes an Audit Log "
                         "entry."
                     ),
