@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sentinel_api.ai_analysis import (
     AiRateLimiter,
@@ -14,12 +14,7 @@ from sentinel_api.ai_analysis import (
     project_ai_analysis,
     run_species_suggestion,
 )
-from sentinel_api.audit import (
-    AuditAction,
-    AuditEntityType,
-    apply_audited_observation_action,
-    record_audit_event,
-)
+from sentinel_api.audit import apply_audited_observation_action
 from sentinel_api.database import DatabaseError, MAX_PAGE_SIZE, QueryFilter
 from sentinel_api.errors import (
     ObservationConflictError,
@@ -28,24 +23,22 @@ from sentinel_api.errors import (
     ObservationNotFoundError,
     ValidationError,
 )
-from sentinel_api.observation_media import strip_image_metadata
+from sentinel_api.media import (
+    MediaNotFoundError,
+    MediaNotUploadedError,
+    process_uploaded_media,
+)
 from sentinel_api.public_exploration import (
     _parse_point,
     _to_manila_date,
     parse_pagination,
     project_taxon_summary,
 )
-from sentinel_api.storage import (
-    MAX_OBJECT_BYTES,
-    SignedUploadUrl,
-    StorageError,
-    StorageObjectNotFoundError,
-)
+from sentinel_api.storage import StorageError
 from sentinel_api.translation import WILDLIFE_CATEGORIES
 
 DEFAULT_MY_OBSERVATIONS_LIMIT = 50
 MAX_OBSERVATION_MEDIA = 5
-SIGNED_UPLOAD_URL_LIFETIME = timedelta(hours=2)
 _MANILA_TZ = timezone(timedelta(hours=8))
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 _OBSERVATION_COLUMNS = (
@@ -77,23 +70,7 @@ _MEDIA_COLUMNS = (
     "exifStrippedAt",
     "createdAt",
 )
-_ALLOWED_MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _LOG = logging.getLogger(__name__)
-
-
-def parse_upload_request(payload: object) -> tuple[str, int]:
-    body = _request_object(payload, {"fileType", "fileSize"}, {"fileType", "fileSize"})
-    file_type = body["fileType"]
-    file_size = body["fileSize"]
-    if not isinstance(file_type, str) or file_type not in _ALLOWED_MEDIA_TYPES:
-        raise ValidationError("unsupported photo type")
-    if (
-        isinstance(file_size, bool)
-        or not isinstance(file_size, int)
-        or not 1 <= file_size <= MAX_OBJECT_BYTES
-    ):
-        raise ValidationError("photo size must be between 1 byte and 10 MB")
-    return file_type, file_size
 
 
 def parse_create_observation_request(payload: object) -> tuple[str, dict[str, object], list[str]]:
@@ -144,46 +121,6 @@ def parse_update_observation_request(
     if not values and media_ids is None:
         raise ValidationError("at least one Observation field must be updated")
     return values, media_ids
-
-
-def create_upload(
-    db: Any,
-    storage: Any,
-    *,
-    account_uuid: str,
-    file_type: str,
-    file_size: int,
-    now: datetime | None = None,
-) -> dict[str, object]:
-    media_uuid = str(uuid4())
-    storage_path = f"observations/{media_uuid}"
-    signed: SignedUploadUrl = storage.create_signed_upload_url(storage_path)
-    issued_at = _utc_now(now)
-    expires_at = issued_at + SIGNED_UPLOAD_URL_LIFETIME
-    db.insert(
-        "observation_media",
-        {
-            "uuid": media_uuid,
-            "observationUuid": None,
-            "storagePath": storage_path,
-            "fileType": file_type,
-            "fileSize": file_size,
-            "createdBy": account_uuid,
-        },
-    )
-    record_audit_event(
-        db,
-        actor=account_uuid,
-        action=AuditAction.UPLOAD_URL_ISSUED,
-        entity_type=AuditEntityType.OBSERVATION_MEDIA,
-        entity_uuid=media_uuid,
-    )
-    return {
-        "mediaId": media_uuid,
-        "uploadUrl": signed.signed_url,
-        "storagePath": signed.path,
-        "expiresAt": expires_at.isoformat(),
-    }
 
 
 def submit_observation(
@@ -597,34 +534,10 @@ def _prepare_media(
             raise ObservationMediaNotReadyError
         if row.get("exifStrippedAt"):
             continue
-        storage_path = row.get("storagePath")
-        file_type = row.get("fileType")
-        if not isinstance(storage_path, str) or not isinstance(file_type, str):
-            raise DatabaseError("Observation media row is invalid")
         try:
-            original = storage.download_object(storage_path)
-        except StorageObjectNotFoundError as error:
+            process_uploaded_media(db, storage, media_uuid, account_uuid)
+        except (MediaNotFoundError, MediaNotUploadedError) as error:
             raise ObservationMediaNotReadyError from error
-        try:
-            sanitized = strip_image_metadata(original.content, content_type=file_type)
-        except ValidationError as error:
-            raise ObservationMediaNotReadyError from error
-        storage.overwrite_object(storage_path, sanitized, content_type=file_type)
-        media_filters: list[QueryFilter] = [
-            QueryFilter("uuid", "eq", media_uuid),
-            QueryFilter("createdBy", "eq", account_uuid),
-            QueryFilter("archivedAt", "is", None),
-        ]
-        media_filters.append(
-            QueryFilter("observationUuid", "is", None)
-        )
-        updated = db.update(
-            "observation_media",
-            {"exifStrippedAt": datetime.now(timezone.utc).isoformat()},
-            filters=media_filters,
-        )
-        if not updated:
-            raise ObservationMediaNotReadyError
 
 
 def _get_owned_observation(db: Any, account_uuid: str, observation_uuid: str) -> dict[str, object]:
@@ -849,12 +762,10 @@ __all__ = [
     "ObservationInvalidStatusError",
     "ObservationMediaNotReadyError",
     "ObservationNotFoundError",
-    "create_upload",
     "get_my_observation",
     "list_my_observations",
     "parse_create_observation_request",
     "parse_update_observation_request",
-    "parse_upload_request",
     "submit_observation",
     "update_my_observation",
     "withdraw_my_observation",

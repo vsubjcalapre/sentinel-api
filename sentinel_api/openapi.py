@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sentinel_api.ai_analysis import AI_ANALYSIS_TYPE_SPECIES, AI_DISCLAIMER
 from sentinel_api.database import MAX_PAGE_SIZE
+from sentinel_api.media import ALLOWED_FILE_TYPES, MAX_FILE_SIZE
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.profile import DISPLAY_NAME_MAX_LENGTH, AttributionPreference
 from sentinel_api.public_exploration import (
@@ -15,7 +16,7 @@ from sentinel_api.translation import WILDLIFE_CATEGORIES
 
 OPENAPI_VERSION = "3.1.0"
 API_TITLE = "BioMap Leyte API"
-API_VERSION = "1.2.0"
+API_VERSION = "1.3.0"
 
 
 def _envelope_schema(data_schema: dict[str, object]) -> dict[str, object]:
@@ -253,7 +254,8 @@ def build_openapi_spec() -> dict[str, object]:
                     "description": (
                         "Requires authentication and current Contributor Consent. "
                         "A same-owner clientUuid replay returns the existing Observation "
-                        "without resetting review state."
+                        "without resetting review state. Each mediaIds entry must refer "
+                        "to an owned upload that has been completed and sanitized."
                     ),
                     "tags": ["Contributor"],
                     "security": [{"BearerAuth": []}],
@@ -272,8 +274,14 @@ def build_openapi_spec() -> dict[str, object]:
                         "400": _error_response("One or more request fields are invalid."),
                         "401": _error_response("Authentication is required."),
                         "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "413": _error_response(
+                            "An uploaded photo exceeds the 10 MB limit."
+                        ),
                         "409": _error_response(
                             "Client UUID conflicts with another resource or media is not ready."
+                        ),
+                        "415": _error_response(
+                            "An uploaded photo is not a supported image of its declared type."
                         ),
                         "503": _error_response(
                             "Database, Storage, or authentication service unavailable."
@@ -338,33 +346,15 @@ def build_openapi_spec() -> dict[str, object]:
                         "401": _error_response("Authentication is required."),
                         "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
                         "404": _error_response("Observation not found."),
+                        "413": _error_response(
+                            "An uploaded photo exceeds the 10 MB limit."
+                        ),
                         "409": _error_response(
                             "Observation is not in Needs Changes or media is not ready."
                         ),
-                        "503": _error_response(
-                            "Database, Storage, or authentication service unavailable."
+                        "415": _error_response(
+                            "An uploaded photo is not a supported image of its declared type."
                         ),
-                    },
-                }
-            },
-            "/v1/uploads": {
-                "post": {
-                    "operationId": "createObservationUpload",
-                    "summary": "Issue a signed upload URL for a Contributor-owned photo",
-                    "description": "Requires authentication and current Contributor Consent.",
-                    "tags": ["Contributor"],
-                    "security": [{"BearerAuth": []}],
-                    "requestBody": _json_body(
-                        "#/components/schemas/UploadSignedUrlRequest"
-                    ),
-                    "responses": {
-                        "201": _ok_response(
-                            "Signed upload URL issued (UPLOAD_URL_ISSUED).",
-                            "#/components/schemas/UploadSignedUrlResponse",
-                        ),
-                        "400": _error_response("Invalid file type or size."),
-                        "401": _error_response("Authentication is required."),
-                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
                         "503": _error_response(
                             "Database, Storage, or authentication service unavailable."
                         ),
@@ -577,6 +567,88 @@ def build_openapi_spec() -> dict[str, object]:
                     },
                 }
             },
+            "/v1/uploads": {
+                "post": {
+                    "operationId": "createPhotoUpload",
+                    "summary": "Get a signed URL to upload one photo",
+                    "description": (
+                        "Creates an unattached photo upload and returns a short-lived "
+                        "signed URL. Upload the photo bytes with PUT to uploadUrl, "
+                        "sending the same Content-Type as fileType, before expiresAt. "
+                        "Then call POST /v1/uploads/{uuid}/complete before adding "
+                        "mediaIds to an Observation. The URL uploads once and cannot "
+                        "overwrite. Uploads never attached to an "
+                        "Observation are deleted after 24 hours. Writes an Audit Log "
+                        "entry."
+                    ),
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "requestBody": _json_body("#/components/schemas/UploadRequest"),
+                    "responses": {
+                        "201": _ok_response(
+                            "Signed upload URL issued (UPLOAD_URL_ISSUED).",
+                            "#/components/schemas/UploadTicketResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "413": _error_response(
+                            "fileSize is larger than 10 MB (PAYLOAD_TOO_LARGE)."
+                        ),
+                        "415": _error_response(
+                            "fileType is not image/jpeg, image/png, or image/webp "
+                            "(UNSUPPORTED_MEDIA_TYPE)."
+                        ),
+                        "503": _error_response("Database, Storage, or authentication service unavailable."),
+                    },
+                }
+            },
+            "/v1/uploads/{uuid}/complete": {
+                "post": {
+                    "operationId": "completePhotoUpload",
+                    "summary": "Process an uploaded photo so it can be attached",
+                    "description": (
+                        "Checks the uploaded photo's real type and size, removes all "
+                        "metadata (EXIF, GPS, XMP, ICC, text), applies its orientation, "
+                        "shrinks it to at most 4096 px on the long edge (never "
+                        "enlarges), and stores the cleaned photo. Only the uploader can call it. "
+                        "Safe to repeat: a processed photo is returned unchanged. When "
+                        "the photo is refused (413 or 415) it is deleted; request a new "
+                        "upload. Writes an Audit Log entry."
+                    ),
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "description": "mediaId returned by POST /v1/uploads.",
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "responses": {
+                        "200": _ok_response(
+                            "Photo processed and ready to attach (UPLOAD_COMPLETED).",
+                            "#/components/schemas/UploadedMediaResponse",
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "404": _error_response("No upload with this id belongs to the caller."),
+                        "409": _error_response(
+                            "The photo has not been uploaded yet (MEDIA_NOT_READY)."
+                        ),
+                        "413": _error_response(
+                            "The uploaded photo is larger than 10 MB (PAYLOAD_TOO_LARGE)."
+                        ),
+                        "415": _error_response(
+                            "The uploaded file is not a readable, single-frame image of "
+                            "the declared type (UNSUPPORTED_MEDIA_TYPE)."
+                        ),
+                        "503": _error_response("Database, Storage, or authentication service unavailable."),
+                    },
+                }
+            },
             "/v1/me/observations/{uuid}/ai/retry": {
                 "post": {
                     "operationId": "retryMyObservationAiAnalysis",
@@ -686,36 +758,6 @@ def build_openapi_spec() -> dict[str, object]:
                         "longitude": {"type": "number", "minimum": -180, "maximum": 180},
                     },
                 },
-                "UploadSignedUrlRequest": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["fileType", "fileSize"],
-                    "properties": {
-                        "fileType": {
-                            "type": "string",
-                            "enum": ["image/jpeg", "image/png", "image/webp"],
-                        },
-                        "fileSize": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 10_485_760,
-                        },
-                    },
-                },
-                "UploadSignedUrl": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["mediaId", "uploadUrl", "storagePath", "expiresAt"],
-                    "properties": {
-                        "mediaId": {"type": "string", "format": "uuid"},
-                        "uploadUrl": {"type": "string", "format": "uri"},
-                        "storagePath": {"type": "string"},
-                        "expiresAt": {"type": "string", "format": "date-time"},
-                    },
-                },
-                "UploadSignedUrlResponse": _envelope_schema(
-                    {"$ref": "#/components/schemas/UploadSignedUrl"}
-                ),
                 "CreateObservationRequest": {
                     "type": "object",
                     "additionalProperties": False,
@@ -1121,6 +1163,71 @@ def build_openapi_spec() -> dict[str, object]:
                         },
                     },
                 },
+                "MediaFileType": {
+                    "type": "string",
+                    "enum": list(ALLOWED_FILE_TYPES),
+                },
+                "UploadRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["fileType", "fileSize"],
+                    "properties": {
+                        "fileType": {"$ref": "#/components/schemas/MediaFileType"},
+                        "fileSize": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_FILE_SIZE,
+                            "description": "Size in bytes of the photo to upload.",
+                        },
+                    },
+                },
+                "UploadTicket": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["mediaId", "uploadUrl", "storagePath", "expiresAt"],
+                    "properties": {
+                        "mediaId": {"type": "string", "format": "uuid"},
+                        "uploadUrl": {
+                            "type": "string",
+                            "format": "uri",
+                            "description": "Signed URL; PUT the photo bytes here.",
+                        },
+                        "storagePath": {
+                            "type": "string",
+                            "pattern": "^observations/[0-9a-f-]{36}$",
+                        },
+                        "expiresAt": {"type": "string", "format": "date-time"},
+                    },
+                },
+                "UploadTicketResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/UploadTicket"}
+                ),
+                "UploadedMedia": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "mediaId",
+                        "storagePath",
+                        "fileType",
+                        "fileSize",
+                        "exifStrippedAt",
+                    ],
+                    "properties": {
+                        "mediaId": {"type": "string", "format": "uuid"},
+                        "storagePath": {"type": "string"},
+                        "fileType": {"$ref": "#/components/schemas/MediaFileType"},
+                        "fileSize": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_FILE_SIZE,
+                            "description": "Size in bytes of the cleaned photo.",
+                        },
+                        "exifStrippedAt": {"type": "string", "format": "date-time"},
+                    },
+                },
+                "UploadedMediaResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/UploadedMedia"}
+                ),
                 "ErrorResponse": _envelope_schema({"type": "null"}),
             },
         },

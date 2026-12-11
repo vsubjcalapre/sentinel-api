@@ -23,15 +23,22 @@ from sentinel_api.database import SupabaseDatabase
 from sentinel_api.envelope import make_envelope
 from sentinel_api.errors import register_error_handlers
 from sentinel_api.jwt_verifier import SessionVerifier
+from sentinel_api.media import (
+    MediaNotFoundError,
+    MediaNotUploadedError,
+    MediaTooLargeError,
+    UnsupportedMediaTypeError,
+    issue_upload,
+    parse_upload_request,
+    process_uploaded_media,
+)
 from sentinel_api.openapi import build_openapi_spec
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.observations import (
-    create_upload,
     get_my_observation,
     list_my_observations,
     parse_create_observation_request,
     parse_update_observation_request,
-    parse_upload_request,
     submit_observation,
     update_my_observation,
     withdraw_my_observation,
@@ -121,6 +128,22 @@ def create_app(
 
     register_error_handlers(app)
 
+    @app.errorhandler(MediaTooLargeError)
+    def handle_media_too_large(_error):
+        return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
+
+    @app.errorhandler(UnsupportedMediaTypeError)
+    def handle_unsupported_media_type(_error):
+        return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
+
+    @app.errorhandler(MediaNotFoundError)
+    def handle_media_not_found(_error):
+        return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
+
+    @app.errorhandler(MediaNotUploadedError)
+    def handle_media_not_uploaded(_error):
+        return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
+
     @app.before_request
     def handle_cors_preflight():
         if request.method != "OPTIONS" or request.url_rule is None:
@@ -198,16 +221,15 @@ def create_app(
     @require_auth
     @require_current_consent
     def v1_create_upload():
-        file_type, file_size = parse_upload_request(request.get_json(silent=True))
+        upload_request = parse_upload_request(request.get_json(silent=True))
         storage_client = get_configured_storage()
         if storage_client is None:
             return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
-        upload = create_upload(
+        upload = issue_upload(
             get_database(),
             storage_client,
-            account_uuid=current_user().account_uuid,
-            file_type=file_type,
-            file_size=file_size,
+            current_user(),
+            upload_request,
         )
         return make_envelope(upload, OperationCode.UPLOAD_URL_ISSUED), 201
 
@@ -335,6 +357,21 @@ def create_app(
         except ConsentNoticeOutdatedError:
             return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
         return make_envelope(profile, OperationCode.CONSENT_RECORDED)
+
+    @v1.post("/uploads/<uuid>/complete")
+    @require_auth
+    @require_current_consent
+    def v1_complete_upload(uuid: str):
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        media = process_uploaded_media(
+            get_database(),
+            storage_client,
+            uuid,
+            current_user().account_uuid,
+        )
+        return make_envelope(media, OperationCode.UPLOAD_COMPLETED)
 
     @v1.post("/me/observations/<uuid>/ai/retry")
     @require_auth

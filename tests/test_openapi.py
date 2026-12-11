@@ -125,8 +125,8 @@ def test_openapi_documents_contributor_observation_lifecycle_contract():
 
     for schema_name in (
         "ExactLocation",
-        "UploadSignedUrlRequest",
-        "UploadSignedUrlResponse",
+        "UploadRequest",
+        "UploadTicketResponse",
         "CreateObservationRequest",
         "UpdateObservationRequest",
         "ContributorObservation",
@@ -170,3 +170,22 @@ def test_openapi_documents_profile_and_consent_contract():
     assert "409" in document["paths"]["/v1/me/consent"]["post"]["responses"]
     retry_403 = document["paths"]["/v1/me/observations/{uuid}/ai/retry"]["post"]["responses"]["403"]
     assert "Not retryable" in retry_403["description"]
+
+
+def test_openapi_documents_photo_upload_contract():
+    app = create_app(Settings.from_environment({}))
+    document = app.test_client().get("/v1/openapi.json").get_json()
+    schemas = document["components"]["schemas"]
+    create = document["paths"]["/v1/uploads"]["post"]
+    complete = document["paths"]["/v1/uploads/{uuid}/complete"]["post"]
+
+    assert sum(rule.rule == "/v1/uploads" for rule in app.url_map.iter_rules()) == 1
+    assert set(create["responses"]) == {"201", "400", "401", "403", "413", "415", "503"}
+    assert set(complete["responses"]) == {"200", "401", "403", "404", "409", "413", "415", "503"}
+    assert "Not retryable" in create["responses"]["403"]["description"]
+    assert "before adding mediaIds" in create["description"]
+    assert schemas["UploadRequest"]["required"] == ["fileType", "fileSize"]
+    assert schemas["UploadRequest"]["properties"]["fileSize"]["maximum"] == 10_485_760
+    assert schemas["MediaFileType"]["enum"] == ["image/jpeg", "image/png", "image/webp"]
+    assert schemas["UploadTicket"]["required"] == ["mediaId", "uploadUrl", "storagePath", "expiresAt"]
+    assert OperationCode.UPLOAD_COMPLETED.value in schemas["OperationCode"]["enum"]
