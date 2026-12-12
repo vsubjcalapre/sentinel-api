@@ -330,17 +330,30 @@ def test_expires_at_comes_from_the_token_exp_claim():
 @pytest.mark.parametrize(
     "token",
     [
+        _fake_jwt({"url": "observation-media/x"}),
+    ],
+)
+def test_expires_at_falls_back_to_two_hours_when_exp_claim_is_absent(token):
+    assert signed_upload_expires_at(token, ISSUED_AT) == ISSUED_AT + SIGNED_UPLOAD_FALLBACK_TTL
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
         None,
         "",
         "not-a-jwt",
-        _fake_jwt({"url": "observation-media/x"}),
         _fake_jwt({"exp": "soon"}),
         _fake_jwt({"exp": True}),
+        _fake_jwt({"exp": None}),
+        _fake_jwt({"exp": 1e100}),
+        _fake_jwt({"exp": int(ISSUED_AT.timestamp())}),
         _fake_jwt({"exp": int((ISSUED_AT - timedelta(minutes=1)).timestamp())}),
     ],
 )
-def test_expires_at_falls_back_to_two_hours_when_exp_is_missing_or_invalid(token):
-    assert signed_upload_expires_at(token, ISSUED_AT) == ISSUED_AT + SIGNED_UPLOAD_FALLBACK_TTL
+def test_expires_at_rejects_missing_token_or_invalid_exp_claim(token):
+    with pytest.raises(StorageError):
+        signed_upload_expires_at(token, ISSUED_AT)
 
 
 def test_expires_at_is_capped_at_the_24_hour_purge_window():
@@ -566,7 +579,7 @@ def test_create_upload_reports_the_token_expiry_and_falls_back_to_two_hours():
     storage.token = _fake_jwt({"exp": int(exp.timestamp())})
     with_exp = _create_upload(client).get_json()["data"]
 
-    storage.token = None
+    storage.token = _fake_jwt({"url": "observation-media/x"})
     before = datetime.now(timezone.utc)
     without_exp = _create_upload(client).get_json()["data"]
     after = datetime.now(timezone.utc)

@@ -84,12 +84,17 @@ Adapters validate their required variables at construction time via
   Storage bucket via short-lived signed upload URLs issued by `POST /v1/uploads`
   (`SupabaseStorage.create_signed_upload_url`), avoiding Vercel's 4.5 MB
   serverless request body limit.
+- The `observation-media` bucket must be configured separately in Supabase as
+  private, with a 10 MB (`10485760` byte) file size limit and allowed MIME types
+  `image/jpeg`, `image/png`, and `image/webp`. `STORAGE_BUCKET` selects the
+  bucket; setting it does not create or configure the bucket.
 - `POST /v1/uploads` (`{fileType, fileSize}` → 201 `{mediaId, uploadUrl,
   storagePath, expiresAt}`) inserts the unattached `observation_media` row
   *before* signing, uses `storage_path = observations/<media uuid>` (never the
   account ID), and never enables upsert on the signed upload URL, so a reused
-  token cannot overwrite a stripped photo. `expiresAt` is read from the
-  upload token's `exp` claim, falling back to issue time + 2 hours.
+  token cannot overwrite an existing object. `expiresAt` is read from the
+  upload token's `exp` claim, falling back to issue time + 2 hours only when the
+  claim is absent.
 - `POST /v1/uploads/{uuid}/complete` (uploader only, idempotent) runs
   `process_uploaded_media` in `sentinel_api/media.py`: it downloads the
   object, checks its real type and size from the bytes, re-encodes it with

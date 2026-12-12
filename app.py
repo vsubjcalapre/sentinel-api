@@ -34,6 +34,15 @@ from sentinel_api.media import (
 )
 from sentinel_api.openapi import build_openapi_spec
 from sentinel_api.operation_codes import OperationCode
+from sentinel_api.observations import (
+    get_my_observation,
+    list_my_observations,
+    parse_create_observation_request,
+    parse_update_observation_request,
+    submit_observation,
+    update_my_observation,
+    withdraw_my_observation,
+)
 from sentinel_api.profile import (
     ConsentNoticeOutdatedError,
     PrivacyNoticeUnavailableError,
@@ -94,6 +103,12 @@ def create_app(
             app.config["STORAGE"] = storage_client
         return storage_client
 
+    def get_configured_storage():
+        try:
+            return get_storage()
+        except ValueError:
+            return None
+
     def get_ai_provider() -> SpeciesSuggestionProvider | None:
         provider = app.config.get("AI_PROVIDER")
         if provider is None:
@@ -112,6 +127,22 @@ def create_app(
         return limiter
 
     register_error_handlers(app)
+
+    @app.errorhandler(MediaTooLargeError)
+    def handle_media_too_large(_error):
+        return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
+
+    @app.errorhandler(UnsupportedMediaTypeError)
+    def handle_unsupported_media_type(_error):
+        return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
+
+    @app.errorhandler(MediaNotFoundError)
+    def handle_media_not_found(_error):
+        return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
+
+    @app.errorhandler(MediaNotUploadedError)
+    def handle_media_not_uploaded(_error):
+        return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
 
     @app.before_request
     def handle_cors_preflight():
@@ -186,6 +217,109 @@ def create_app(
             return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
         return make_envelope(detail, OperationCode.OBSERVATION_OK)
 
+    @v1.post("/uploads")
+    @require_auth
+    @require_current_consent
+    def v1_create_upload():
+        upload_request = parse_upload_request(request.get_json(silent=True))
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        upload = issue_upload(
+            get_database(),
+            storage_client,
+            current_user(),
+            upload_request,
+        )
+        return make_envelope(upload, OperationCode.UPLOAD_URL_ISSUED), 201
+
+    @v1.post("/observations")
+    @require_auth
+    @require_current_consent
+    def v1_submit_observation():
+        client_uuid, values, media_uuids = parse_create_observation_request(
+            request.get_json(silent=True)
+        )
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        user = current_user()
+        observation, created = submit_observation(
+            get_database(),
+            storage_client,
+            account_uuid=user.account_uuid,
+            client_uuid=client_uuid,
+            payload=values,
+            media_uuids=media_uuids,
+            ai_provider=get_ai_provider(),
+            ai_rate_limiter=get_ai_rate_limiter(),
+        )
+        response = make_envelope(observation, OperationCode.OBSERVATION_SUBMITTED)
+        return response, 201 if created else 200
+
+    @v1.get("/me/observations")
+    @require_auth
+    def v1_list_my_observations():
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        observations = list_my_observations(
+            get_database(),
+            storage_client,
+            account_uuid=current_user().account_uuid,
+            args=request.args,
+        )
+        return make_envelope(observations, OperationCode.OBSERVATIONS_LISTED)
+
+    @v1.get("/me/observations/<uuid>")
+    @require_auth
+    def v1_get_my_observation(uuid: str):
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        observation = get_my_observation(
+            get_database(),
+            storage_client,
+            account_uuid=current_user().account_uuid,
+            observation_uuid=uuid,
+        )
+        return make_envelope(observation, OperationCode.OBSERVATION_OK)
+
+    @v1.patch("/observations/<uuid>")
+    @v1.patch("/me/observations/<uuid>")
+    @require_auth
+    @require_current_consent
+    def v1_update_my_observation(uuid: str):
+        values, media_uuids = parse_update_observation_request(
+            request.get_json(silent=True)
+        )
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        user = current_user()
+        observation = update_my_observation(
+            get_database(),
+            storage_client,
+            account_uuid=user.account_uuid,
+            observation_uuid=uuid,
+            payload=values,
+            media_uuids=media_uuids,
+            ai_provider=get_ai_provider(),
+            ai_rate_limiter=get_ai_rate_limiter(),
+        )
+        return make_envelope(observation, OperationCode.OBSERVATION_UPDATED)
+
+    @v1.post("/observations/<uuid>/withdraw")
+    @require_auth
+    def v1_withdraw_my_observation(uuid: str):
+        result = withdraw_my_observation(
+            get_database(),
+            account_uuid=current_user().account_uuid,
+            observation_uuid=uuid,
+        )
+        return make_envelope(result, OperationCode.OBSERVATION_WITHDRAWN)
+
+    @v1.get("/privacy-notice/current")
     @v1.get("/privacy-notice")
     def v1_get_privacy_notice():
         try:
@@ -225,45 +359,19 @@ def create_app(
             return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
         return make_envelope(profile, OperationCode.CONSENT_RECORDED)
 
-    # Photo uploads (ADR-0002): issue a signed upload URL, then strip the
-    # uploaded photo's metadata once the client reports the upload complete.
-    @v1.post("/uploads")
-    @require_auth
-    @require_current_consent
-    def v1_create_upload():
-        try:
-            upload_request = parse_upload_request(request.get_json(silent=True))
-        except UnsupportedMediaTypeError:
-            return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
-        except MediaTooLargeError:
-            return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
-        upload = issue_upload(
-            get_database(),
-            get_storage(),
-            current_user(),
-            upload_request,
-        )
-        return jsonify(make_envelope(upload, OperationCode.UPLOAD_URL_ISSUED)), 201
-
     @v1.post("/uploads/<uuid>/complete")
     @require_auth
     @require_current_consent
     def v1_complete_upload(uuid: str):
-        try:
-            media = process_uploaded_media(
-                get_database(),
-                get_storage(),
-                uuid,
-                current_user().account_uuid,
-            )
-        except MediaNotFoundError:
-            return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
-        except MediaNotUploadedError:
-            return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
-        except UnsupportedMediaTypeError:
-            return jsonify(make_envelope(None, OperationCode.UNSUPPORTED_MEDIA_TYPE)), 415
-        except MediaTooLargeError:
-            return jsonify(make_envelope(None, OperationCode.PAYLOAD_TOO_LARGE)), 413
+        storage_client = get_configured_storage()
+        if storage_client is None:
+            return jsonify(make_envelope(None, OperationCode.SERVICE_UNAVAILABLE)), 503
+        media = process_uploaded_media(
+            get_database(),
+            storage_client,
+            uuid,
+            current_user().account_uuid,
+        )
         return make_envelope(media, OperationCode.UPLOAD_COMPLETED)
 
     @v1.post("/me/observations/<uuid>/ai/retry")

@@ -280,7 +280,7 @@ def test_upsert_batch_rejects_conflicting_client_created_by_and_duplicate_uuids(
         )
 
 
-def test_all_five_database_rpcs_work_and_translate():
+def test_all_six_database_rpcs_work_and_translate():
     seen: list[tuple[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -316,6 +316,8 @@ def test_all_five_database_rpcs_work_and_translate():
                 json=[{"storage_path": "observations/unapproved-1"}],
                 request=request,
             )
+        if request.url.path.endswith("/rpc/apply_contributor_observation_action"):
+            return httpx.Response(200, json={"outcome": "created"}, request=request)
         raise AssertionError(f"unexpected path {request.url.path}")
 
     db = make_db(handler)
@@ -330,6 +332,13 @@ def test_all_five_database_rpcs_work_and_translate():
     ]
     assert db.run_retention_purge() == ["observations/media-1", "observations/media-2"]
     assert db.erase_contributor("acct-1") == ["observations/unapproved-1"]
+    assert db.apply_contributor_observation_action(
+        operation="submit",
+        actor="acct-1",
+        observation_uuid="obs-1",
+        payload={"wildlife_category": "bird"},
+        media_uuids=["media-1"],
+    ) == {"outcome": "created"}
 
     assert seen == [
         ("/rest/v1/rpc/current_privacy_notice_uuid", {}),
@@ -340,6 +349,16 @@ def test_all_five_database_rpcs_work_and_translate():
         ),
         ("/rest/v1/rpc/run_retention_purge", {}),
         ("/rest/v1/rpc/erase_contributor", {"p_account": "acct-1"}),
+        (
+            "/rest/v1/rpc/apply_contributor_observation_action",
+            {
+                "p_operation": "submit",
+                "p_actor": "acct-1",
+                "p_observation_uuid": "obs-1",
+                "p_payload": {"wildlife_category": "bird"},
+                "p_media_uuids": ["media-1"],
+            },
+        ),
     ]
 
 

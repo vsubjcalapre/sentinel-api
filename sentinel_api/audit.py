@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Protocol
 from uuid import UUID
@@ -56,6 +56,24 @@ class AuditDatabase(Protocol):
         table: str,
         row: Mapping[str, object],
     ) -> dict[str, object]: ...
+
+class ObservationActionDatabase(Protocol):
+    def apply_contributor_observation_action(
+        self,
+        *,
+        operation: str,
+        actor: str,
+        observation_uuid: str,
+        payload: Mapping[str, object],
+        media_uuids: Sequence[str] | None,
+    ) -> dict[str, object]: ...
+
+
+_OBSERVATION_ACTIONS: Mapping[str, AuditAction] = {
+    "submit": AuditAction.OBSERVATION_SUBMITTED,
+    "update": AuditAction.OBSERVATION_UPDATED,
+    "withdraw": AuditAction.OBSERVATION_WITHDRAWN,
+}
 
 
 def _validate_uuid(value: object, field_name: str) -> str:
@@ -120,9 +138,35 @@ def record_audit_event(
     return db.insert("audit_log", payload)
 
 
+def apply_audited_observation_action(
+    db: ObservationActionDatabase,
+    *,
+    operation: str,
+    actor: str,
+    observation_uuid: str,
+    payload: Mapping[str, object],
+    media_uuids: Sequence[str] | None,
+) -> dict[str, object]:
+    """Apply a lifecycle transition with its identifier-only Audit Log entry."""
+    action = _OBSERVATION_ACTIONS.get(operation)
+    if action is None:
+        raise ValueError("unsupported observation audit action")
+    normalized_actor = _validate_uuid(actor, "actor")
+    normalized_observation = _validate_uuid(observation_uuid, "entity_uuid")
+    return db.apply_contributor_observation_action(
+        operation=operation,
+        actor=normalized_actor,
+        observation_uuid=normalized_observation,
+        payload=payload,
+        media_uuids=media_uuids,
+    )
+
+
 __all__ = [
     "AuditAction",
     "AuditDatabase",
     "AuditEntityType",
+    "ObservationActionDatabase",
+    "apply_audited_observation_action",
     "record_audit_event",
 ]

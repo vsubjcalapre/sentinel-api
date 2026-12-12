@@ -24,6 +24,22 @@ class ValidationError(Exception):
     """Raised when client query or request parameters fail validation."""
 
 
+class ObservationNotFoundError(Exception):
+    """Raised when an Observation is missing or is not owned by the caller."""
+
+
+class ObservationConflictError(Exception):
+    """Raised when a client UUID is already owned by another account."""
+
+
+class ObservationInvalidStatusError(Exception):
+    """Raised when a lifecycle action is not allowed in the current status."""
+
+
+class ObservationMediaNotReadyError(Exception):
+    """Raised when media is unowned, attached elsewhere, or not EXIF-clean."""
+
+
 def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(MissingBearerToken)
     @app.errorhandler(InvalidBearerToken)
@@ -50,6 +66,22 @@ def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(ValidationError)
     def handle_validation_error(_error):
         return jsonify(make_envelope(None, OperationCode.VALIDATION_ERROR)), 400
+
+    @app.errorhandler(ObservationNotFoundError)
+    def handle_observation_not_found(_error):
+        return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
+
+    @app.errorhandler(ObservationConflictError)
+    def handle_observation_conflict(_error):
+        return jsonify(make_envelope(None, OperationCode.CONFLICT)), 409
+
+    @app.errorhandler(ObservationInvalidStatusError)
+    def handle_observation_invalid_status(_error):
+        return jsonify(make_envelope(None, OperationCode.INVALID_STATUS_TRANSITION)), 409
+
+    @app.errorhandler(ObservationMediaNotReadyError)
+    def handle_observation_media_not_ready(_error):
+        return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
 
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):

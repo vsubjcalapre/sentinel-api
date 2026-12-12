@@ -203,12 +203,12 @@ def signed_upload_expires_at(token: str | None, issued_at: datetime) -> datetime
     """Expiry of a signed upload URL, from its token's ``exp`` claim.
 
     The token comes straight from Supabase Storage over TLS; its signature is
-    not checked because the value is only reported back to the client. When
-    the claim is missing or implausible, the documented 2-hour lifetime is used.
+    not checked because the value is only reported back to the client. The
+    documented 2-hour lifetime is used only when a valid token has no ``exp``.
     """
     fallback = issued_at + SIGNED_UPLOAD_FALLBACK_TTL
     if not token:
-        return fallback
+        raise StorageError("Supabase Storage returned an upload URL without a token")
     try:
         claims = jwt.decode(
             token,
@@ -221,17 +221,19 @@ def signed_upload_expires_at(token: str | None, issued_at: datetime) -> datetime
                 "verify_iss": False,
             },
         )
-    except jwt.PyJWTError:
+    except jwt.PyJWTError as error:
+        raise StorageError("Supabase Storage returned an invalid upload token") from error
+    if "exp" not in claims:
         return fallback
-    exp = claims.get("exp") if isinstance(claims, dict) else None
+    exp = claims["exp"]
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-        return fallback
+        raise StorageError("Supabase Storage returned an invalid upload expiration")
     try:
         expires_at = datetime.fromtimestamp(exp, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return fallback
+    except (OverflowError, OSError, ValueError) as error:
+        raise StorageError("Supabase Storage returned an invalid upload expiration") from error
     if expires_at <= issued_at:
-        return fallback
+        raise StorageError("Supabase Storage returned an expired upload token")
     return min(expires_at, issued_at + MAX_SIGNED_UPLOAD_TTL)
 
 

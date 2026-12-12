@@ -374,6 +374,31 @@ class SupabaseDatabase:
         result = self._rpc("erase_contributor", {"p_account": account_uuid})
         return self._extract_storage_paths(result)
 
+    def apply_contributor_observation_action(
+        self,
+        *,
+        operation: str,
+        actor: str,
+        observation_uuid: str,
+        payload: Mapping[str, object],
+        media_uuids: Sequence[str] | None,
+    ) -> dict[str, object]:
+        self._validate_non_empty_id(actor, "actor")
+        self._validate_non_empty_id(observation_uuid, "observation_uuid")
+        result = self._rpc(
+            "apply_contributor_observation_action",
+            {
+                "p_operation": operation,
+                "p_actor": actor,
+                "p_observation_uuid": observation_uuid,
+                "p_payload": dict(payload),
+                "p_media_uuids": list(media_uuids) if media_uuids is not None else None,
+            },
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("outcome"), str):
+            raise DatabaseError("Supabase returned an invalid response")
+        return result
+
     @staticmethod
     def _extract_storage_paths(result: object) -> list[str]:
         if not isinstance(result, list):

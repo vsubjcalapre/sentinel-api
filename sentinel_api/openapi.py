@@ -11,6 +11,7 @@ from sentinel_api.public_exploration import (
     GRID_PRECISION_KM,
     PUBLIC_LICENSE,
 )
+from sentinel_api.observations import DEFAULT_MY_OBSERVATIONS_LIMIT
 from sentinel_api.translation import WILDLIFE_CATEGORIES
 
 OPENAPI_VERSION = "3.1.0"
@@ -246,7 +247,47 @@ def build_openapi_spec() -> dict[str, object]:
                         "400": _error_response("Invalid filter or pagination query parameters."),
                         "503": _error_response("Database or Storage temporarily unavailable."),
                     },
-                }
+                },
+                "post": {
+                    "operationId": "submitObservation",
+                    "summary": "Submit a new Observation or replay an offline Draft",
+                    "description": (
+                        "Requires authentication and current Contributor Consent. "
+                        "A same-owner clientUuid replay returns the existing Observation "
+                        "without resetting review state. Each mediaIds entry must refer "
+                        "to an owned upload that has been completed and sanitized."
+                    ),
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "requestBody": _json_body(
+                        "#/components/schemas/CreateObservationRequest"
+                    ),
+                    "responses": {
+                        "201": _ok_response(
+                            "Observation created (OBSERVATION_SUBMITTED).",
+                            "#/components/schemas/ContributorObservationResponse",
+                        ),
+                        "200": _ok_response(
+                            "Existing Observation returned on idempotent replay.",
+                            "#/components/schemas/ContributorObservationResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "413": _error_response(
+                            "An uploaded photo exceeds the 10 MB limit."
+                        ),
+                        "409": _error_response(
+                            "Client UUID conflicts with another resource or media is not ready."
+                        ),
+                        "415": _error_response(
+                            "An uploaded photo is not a supported image of its declared type."
+                        ),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                },
             },
             "/v1/observations/{uuid}": {
                 "get": {
@@ -275,12 +316,194 @@ def build_openapi_spec() -> dict[str, object]:
                         "404": _error_response("Observation not found or not approved."),
                         "503": _error_response("Database or Storage temporarily unavailable."),
                     },
+                },
+                "patch": {
+                    "operationId": "updateMyObservationLegacyPath",
+                    "summary": "Edit and resubmit an owned Observation in Needs Changes",
+                    "description": (
+                        "Compatibility alias for PATCH /v1/me/observations/{uuid}; "
+                        "requires authentication and current Contributor Consent."
+                    ),
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "requestBody": _json_body(
+                        "#/components/schemas/UpdateObservationRequest"
+                    ),
+                    "responses": {
+                        "200": _ok_response(
+                            "Observation updated and resubmitted (OBSERVATION_UPDATED).",
+                            "#/components/schemas/ContributorObservationResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "404": _error_response("Observation not found."),
+                        "413": _error_response(
+                            "An uploaded photo exceeds the 10 MB limit."
+                        ),
+                        "409": _error_response(
+                            "Observation is not in Needs Changes or media is not ready."
+                        ),
+                        "415": _error_response(
+                            "An uploaded photo is not a supported image of its declared type."
+                        ),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/me/observations": {
+                "get": {
+                    "operationId": "listMyObservations",
+                    "summary": "List the signed-in user's Observations",
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        *_pagination_parameters(DEFAULT_MY_OBSERVATIONS_LIMIT),
+                        {
+                            "name": "updated_since",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "string", "format": "date-time"},
+                        },
+                    ],
+                    "responses": {
+                        "200": _ok_response(
+                            "Own Observations, including Exact Location and AI Analysis.",
+                            "#/components/schemas/ContributorObservationListResponse",
+                        ),
+                        "400": _error_response(
+                            "Invalid pagination or updated_since parameter."
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/me/observations/{uuid}": {
+                "get": {
+                    "operationId": "getMyObservation",
+                    "summary": "Retrieve one of the signed-in user's Observations",
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "responses": {
+                        "200": _ok_response(
+                            "Own Observation detail, including Exact Location and AI Analysis.",
+                            "#/components/schemas/ContributorObservationResponse",
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "404": _error_response("Observation not found."),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                },
+                "patch": {
+                    "operationId": "updateMyObservation",
+                    "summary": "Edit and resubmit an owned Observation in Needs Changes",
+                    "description": "Requires authentication and current Contributor Consent.",
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "requestBody": _json_body(
+                        "#/components/schemas/UpdateObservationRequest"
+                    ),
+                    "responses": {
+                        "200": _ok_response(
+                            "Observation updated and resubmitted (OBSERVATION_UPDATED).",
+                            "#/components/schemas/ContributorObservationResponse",
+                        ),
+                        "400": _error_response("One or more request fields are invalid."),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_CONSENT_REQUIRED_DESCRIPTION),
+                        "404": _error_response("Observation not found."),
+                        "409": _error_response(
+                            "Observation is not in Needs Changes or media is not ready."
+                        ),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                },
+            },
+            "/v1/observations/{uuid}/withdraw": {
+                "post": {
+                    "operationId": "withdrawMyObservation",
+                    "summary": "Withdraw an owned, unclaimed Observation",
+                    "tags": ["Contributor"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "uuid",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "responses": {
+                        "200": _ok_response(
+                            "Observation withdrawn (OBSERVATION_WITHDRAWN).",
+                            "#/components/schemas/ObservationWithdrawalResponse",
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "404": _error_response("Observation not found."),
+                        "409": _error_response(
+                            "Observation has been claimed or is no longer withdrawable."
+                        ),
+                        "503": _error_response(
+                            "Database or authentication service unavailable."
+                        ),
+                    },
                 }
             },
             "/v1/privacy-notice": {
                 "get": {
                     "operationId": "getPrivacyNotice",
                     "summary": "Get the Privacy Notice currently in effect",
+                    "tags": ["Public"],
+                    "security": [],
+                    "responses": {
+                        "200": _ok_response(
+                            "Current Privacy Notice (PRIVACY_NOTICE_OK).",
+                            "#/components/schemas/PrivacyNoticeResponse",
+                        ),
+                        "503": _error_response(
+                            "No Privacy Notice is in effect, or the database is unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/privacy-notice/current": {
+                "get": {
+                    "operationId": "getCurrentPrivacyNotice",
+                    "summary": "Get the current Privacy Notice (web compatibility alias)",
+                    "description": "Compatibility alias for GET /v1/privacy-notice.",
                     "tags": ["Public"],
                     "security": [],
                     "responses": {
@@ -370,8 +593,11 @@ def build_openapi_spec() -> dict[str, object]:
                         "Creates an unattached photo upload and returns a short-lived "
                         "signed URL. Upload the photo bytes with PUT to uploadUrl, "
                         "sending the same Content-Type as fileType, before expiresAt. "
-                        "Then call POST /v1/uploads/{uuid}/complete. The URL uploads "
-                        "once and cannot overwrite. Uploads never attached to an "
+                        "Then call POST /v1/uploads/{uuid}/complete before adding "
+                        "mediaIds to an Observation. The signed URL is created without "
+                        "upsert, so an existing object at that path cannot be overwritten. "
+                        "This does not make the token inherently single-use or revocable. "
+                        "Uploads never attached to an "
                         "Observation are deleted after 24 hours. Writes an Audit Log "
                         "entry."
                     ),
@@ -543,6 +769,201 @@ def build_openapi_spec() -> dict[str, object]:
                     "type": "string",
                     "enum": sorted(WILDLIFE_CATEGORIES),
                 },
+                "ExactLocation": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["latitude", "longitude"],
+                    "properties": {
+                        "latitude": {"type": "number", "minimum": -90, "maximum": 90},
+                        "longitude": {"type": "number", "minimum": -180, "maximum": 180},
+                    },
+                },
+                "CreateObservationRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "clientUuid",
+                        "wildlifeCategory",
+                        "isSensitive",
+                        "exactLocation",
+                        "mediaIds",
+                    ],
+                    "properties": {
+                        "clientUuid": {"type": "string", "format": "uuid"},
+                        "taxonId": {"type": ["string", "null"], "format": "uuid"},
+                        "claimedName": {"type": ["string", "null"]},
+                        "claimedScientificName": {"type": ["string", "null"]},
+                        "wildlifeCategory": {
+                            "$ref": "#/components/schemas/WildlifeCategory"
+                        },
+                        "observedOn": {"type": "string", "format": "date"},
+                        "observedAt": {"type": "string", "format": "date-time"},
+                        "exactLocation": {
+                            "$ref": "#/components/schemas/ExactLocation"
+                        },
+                        "locationAccuracyM": {
+                            "type": ["number", "null"],
+                            "minimum": 0,
+                        },
+                        "isSensitive": {"type": "boolean"},
+                        "fieldNotes": {"type": ["string", "null"]},
+                        "description": {"type": ["string", "null"]},
+                        "habitatNotes": {"type": ["string", "null"]},
+                        "behaviorNotes": {"type": ["string", "null"]},
+                        "mediaIds": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 5,
+                            "items": {"type": "string", "format": "uuid"},
+                        },
+                    },
+                    "oneOf": [
+                        {"required": ["observedOn"]},
+                        {"required": ["observedAt"]},
+                    ],
+                },
+                "UpdateObservationRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "minProperties": 1,
+                    "properties": {
+                        "taxonId": {"type": ["string", "null"], "format": "uuid"},
+                        "claimedName": {"type": ["string", "null"]},
+                        "claimedScientificName": {"type": ["string", "null"]},
+                        "wildlifeCategory": {
+                            "$ref": "#/components/schemas/WildlifeCategory"
+                        },
+                        "observedOn": {"type": "string", "format": "date"},
+                        "observedAt": {"type": "string", "format": "date-time"},
+                        "exactLocation": {
+                            "$ref": "#/components/schemas/ExactLocation"
+                        },
+                        "locationAccuracyM": {
+                            "type": ["number", "null"],
+                            "minimum": 0,
+                        },
+                        "isSensitive": {"type": "boolean"},
+                        "fieldNotes": {"type": ["string", "null"]},
+                        "description": {"type": ["string", "null"]},
+                        "habitatNotes": {"type": ["string", "null"]},
+                        "behaviorNotes": {"type": ["string", "null"]},
+                        "mediaIds": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 5,
+                            "items": {"type": "string", "format": "uuid"},
+                        },
+                    },
+                    "not": {"required": ["observedOn", "observedAt"]},
+                },
+                "ContributorObservation": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "id",
+                        "status",
+                        "taxon",
+                        "claimedName",
+                        "claimedScientificName",
+                        "wildlifeCategory",
+                        "observedOn",
+                        "observedAt",
+                        "exactLocation",
+                        "locationAccuracyM",
+                        "isSensitive",
+                        "isClaimed",
+                        "fieldNotes",
+                        "description",
+                        "habitatNotes",
+                        "behaviorNotes",
+                        "reviewReason",
+                        "aiAnalysis",
+                        "thumbnailUrl",
+                        "photoUrls",
+                        "mediaIds",
+                        "submittedAt",
+                        "statusChangedAt",
+                    ],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "pending",
+                                "claimed",
+                                "needs_changes",
+                                "approved",
+                                "rejected",
+                                "withdrawn",
+                            ],
+                        },
+                        "taxon": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/TaxonSummary"},
+                                {"type": "null"},
+                            ]
+                        },
+                        "claimedName": {"type": ["string", "null"]},
+                        "claimedScientificName": {"type": ["string", "null"]},
+                        "wildlifeCategory": {
+                            "$ref": "#/components/schemas/WildlifeCategory"
+                        },
+                        "observedOn": {"type": "string", "format": "date"},
+                        "observedAt": {"type": "string", "format": "date-time"},
+                        "exactLocation": {
+                            "$ref": "#/components/schemas/ExactLocation"
+                        },
+                        "locationAccuracyM": {"type": ["number", "null"]},
+                        "isSensitive": {"type": "boolean"},
+                        "isClaimed": {"type": "boolean"},
+                        "fieldNotes": {"type": "string"},
+                        "description": {"type": ["string", "null"]},
+                        "habitatNotes": {"type": ["string", "null"]},
+                        "behaviorNotes": {"type": ["string", "null"]},
+                        "reviewReason": {"type": ["string", "null"]},
+                        "aiAnalysis": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/AiAnalysis"},
+                                {"type": "null"},
+                            ]
+                        },
+                        "thumbnailUrl": {"type": ["string", "null"], "format": "uri"},
+                        "photoUrls": {
+                            "type": "array",
+                            "items": {"type": "string", "format": "uri"},
+                        },
+                        "mediaIds": {
+                            "type": "array",
+                            "items": {"type": "string", "format": "uuid"},
+                        },
+                        "submittedAt": {"type": ["string", "null"], "format": "date-time"},
+                        "statusChangedAt": {
+                            "type": ["string", "null"],
+                            "format": "date-time",
+                        },
+                    },
+                },
+                "ContributorObservationResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ContributorObservation"}
+                ),
+                "ContributorObservationListResponse": _envelope_schema(
+                    {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/ContributorObservation"},
+                    }
+                ),
+                "ObservationWithdrawal": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "status"],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "status": {"type": "string", "const": "withdrawn"},
+                    },
+                },
+                "ObservationWithdrawalResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ObservationWithdrawal"}
+                ),
                 "TaxonSummary": {
                     "type": "object",
                     "additionalProperties": False,
