@@ -197,3 +197,31 @@ def test_openapi_documents_photo_upload_contract():
     assert OperationCode.UPLOAD_COMPLETED.value in schemas["OperationCode"]["enum"]
     assert "cannot be overwritten" in create["description"]
     assert "inherently single-use" in create["description"]
+
+
+def test_openapi_documents_reviewer_contract():
+    document = create_app(Settings.from_environment({})).test_client().get("/v1/openapi.json").get_json()
+    paths = document["paths"]
+    schemas = document["components"]["schemas"]
+
+    assert document["info"]["version"] == "1.4.0"
+    for action in ("claim", "unclaim", "approve", "request-changes", "reject"):
+        operation = paths[f"/v1/review/observations/{{uuid}}/{action}"]["post"]
+        assert operation["tags"] == ["Reviewer"]
+        assert operation["security"] == [{"BearerAuth": []}]
+        assert {"401", "403", "404", "409"}.issubset(operation["responses"])
+    sensitivity = paths["/v1/review/observations/{uuid}/sensitivity"]["put"]
+    assert sensitivity["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ReviewSensitivityRequest"
+    }
+    assert "TAXON_REQUIRED" in paths["/v1/review/observations/{uuid}/approve"]["post"]["responses"]["400"]["description"]
+    assert "ALREADY_CLAIMED" in paths["/v1/review/observations/{uuid}/claim"]["post"]["responses"]["409"]["description"]
+    assert schemas["ReviewRejectRequest"]["required"] == ["reason"]
+    assert schemas["ReviewRequestChangesRequest"]["properties"]["reason"]["maxLength"] == 1000
+    assert schemas["ObservationStatus"]["enum"] == [
+        "pending", "claimed", "needs_changes", "approved", "rejected", "withdrawn"
+    ]
+    queue_item = schemas["ReviewObservation"]["properties"]
+    assert "contributorName" in queue_item
+    assert "createdBy" not in queue_item and "claimedBy" not in queue_item
+    assert "exactLocation" in queue_item

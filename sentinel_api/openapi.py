@@ -5,6 +5,12 @@ from sentinel_api.database import MAX_PAGE_SIZE
 from sentinel_api.media import ALLOWED_FILE_TYPES, MAX_FILE_SIZE
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.profile import DISPLAY_NAME_MAX_LENGTH, AttributionPreference
+from sentinel_api.review import (
+    DEFAULT_REVIEW_QUEUE_LIMIT,
+    QUEUE_STATUSES,
+    REASON_MAX_LENGTH,
+)
+from sentinel_api.translation import OBSERVATION_STATUS_DB_TO_API
 from sentinel_api.public_exploration import (
     DEFAULT_OBSERVATIONS_LIMIT,
     DEFAULT_TAXA_LIMIT,
@@ -16,7 +22,7 @@ from sentinel_api.translation import WILDLIFE_CATEGORIES
 
 OPENAPI_VERSION = "3.1.0"
 API_TITLE = "BioMap Leyte API"
-API_VERSION = "1.3.0"
+API_VERSION = "1.4.0"
 
 
 def _envelope_schema(data_schema: dict[str, object]) -> dict[str, object]:
@@ -80,6 +86,51 @@ _DISPLAY_NAME_SCHEMA: dict[str, object] = {
 }
 
 
+_REVIEWER_FORBIDDEN_DESCRIPTION = "Only Reviewers and Administrators may use this route (FORBIDDEN)."
+_REVIEW_UUID_PARAMETER: dict[str, object] = {
+    "name": "uuid",
+    "in": "path",
+    "required": True,
+    "schema": {"type": "string", "format": "uuid"},
+}
+
+
+def _review_action(
+    operation_id: str,
+    summary: str,
+    description: str,
+    success: str,
+    *,
+    request_schema: str | None = None,
+    response_schema: str = "#/components/schemas/ReviewActionResultResponse",
+    extra_errors: dict[str, str] | None = None,
+) -> dict[str, object]:
+    responses: dict[str, object] = {
+        "200": _ok_response(success, response_schema),
+        "400": _error_response("One or more request fields are invalid (VALIDATION_ERROR)."),
+        "401": _error_response("Authentication is required."),
+        "403": _error_response(
+            _REVIEWER_FORBIDDEN_DESCRIPTION + " " + _CONSENT_REQUIRED_DESCRIPTION
+        ),
+        "404": _error_response("Observation not found."),
+    }
+    for status, text in (extra_errors or {}).items():
+        responses[status] = _error_response(text)
+    responses["503"] = _error_response("Database or authentication service unavailable.")
+    operation: dict[str, object] = {
+        "operationId": operation_id,
+        "summary": summary,
+        "description": description + " Writes a review event and an Audit Log entry.",
+        "tags": ["Reviewer"],
+        "security": [{"BearerAuth": []}],
+        "parameters": [dict(_REVIEW_UUID_PARAMETER)],
+        "responses": dict(sorted(responses.items())),
+    }
+    if request_schema is not None:
+        operation["requestBody"] = _json_body(request_schema)
+    return operation
+
+
 def _pagination_parameters(default_limit: int) -> list[dict[str, object]]:
     return [
         {
@@ -125,6 +176,55 @@ _PUBLIC_OBSERVATION_DETAIL_PROPERTIES: dict[str, object] = {
     "photoUrls": {
         "type": "array",
         "items": {"type": "string", "format": "uri"},
+    },
+}
+
+
+_REASON_SCHEMA: dict[str, object] = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": REASON_MAX_LENGTH,
+    "description": "Trimmed; control characters and line breaks are refused. Shown to the Contributor.",
+}
+
+_REVIEW_OBSERVATION_PROPERTIES: dict[str, object] = {
+    "id": {"type": "string", "format": "uuid"},
+    "status": {"$ref": "#/components/schemas/ObservationStatus"},
+    "taxon": {
+        "oneOf": [{"$ref": "#/components/schemas/TaxonSummary"}, {"type": "null"}]
+    },
+    "claimedName": {"type": ["string", "null"]},
+    "claimedScientificName": {"type": ["string", "null"]},
+    "wildlifeCategory": {"$ref": "#/components/schemas/WildlifeCategory"},
+    "observedOn": {"type": "string", "format": "date"},
+    "observedAt": {"type": "string", "format": "date-time"},
+    "submittedAt": {"type": "string", "format": "date-time"},
+    "exactLocation": {"$ref": "#/components/schemas/ExactLocation"},
+    "locationAccuracyM": {"type": ["number", "null"]},
+    "isSensitive": {"type": "boolean"},
+    "contributorName": {
+        "type": "string",
+        "description": "Display name only, or \"Anonymous Contributor\".",
+    },
+    "isClaimed": {"type": "boolean"},
+    "claimedByMe": {"type": "boolean"},
+    "isOwn": {"type": "boolean"},
+    "thumbnailUrl": {"type": ["string", "null"], "format": "uri"},
+}
+
+_REVIEW_OBSERVATION_DETAIL_PROPERTIES: dict[str, object] = {
+    **_REVIEW_OBSERVATION_PROPERTIES,
+    "description": {"type": ["string", "null"]},
+    "habitatNotes": {"type": ["string", "null"]},
+    "behaviorNotes": {"type": ["string", "null"]},
+    "statusChangedAt": {"type": "string", "format": "date-time"},
+    "photoUrls": {"type": "array", "items": {"type": "string", "format": "uri"}},
+    "aiAnalysis": {
+        "oneOf": [{"$ref": "#/components/schemas/AiAnalysis"}, {"type": "null"}]
+    },
+    "reviewHistory": {
+        "type": "array",
+        "items": {"$ref": "#/components/schemas/ReviewEvent"},
     },
 }
 
@@ -481,6 +581,172 @@ def build_openapi_spec() -> dict[str, object]:
                         ),
                     },
                 }
+            },
+            "/v1/review/queue": {
+                "get": {
+                    "operationId": "listReviewQueue",
+                    "summary": "List Observations waiting for review",
+                    "description": (
+                        "Pending and claimed Observations, oldest submission first. "
+                        "Never includes the caller's own Observations. Contributors are "
+                        "shown by display name only."
+                    ),
+                    "tags": ["Reviewer"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "status",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "string", "enum": list(QUEUE_STATUSES)},
+                        },
+                        *_pagination_parameters(DEFAULT_REVIEW_QUEUE_LIMIT),
+                    ],
+                    "responses": {
+                        "200": _ok_response(
+                            "Review Queue (REVIEW_QUEUE_LISTED).",
+                            "#/components/schemas/ReviewQueueResponse",
+                        ),
+                        "400": _error_response("Invalid status or pagination parameter."),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_REVIEWER_FORBIDDEN_DESCRIPTION),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/review/observations/{uuid}": {
+                "get": {
+                    "operationId": "getReviewObservation",
+                    "summary": "Inspect an Observation for review",
+                    "description": (
+                        "Exact Location, notes, EXIF-stripped photos, AI Analysis, and "
+                        "review history. Contributors are shown by display name only."
+                    ),
+                    "tags": ["Reviewer"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [dict(_REVIEW_UUID_PARAMETER)],
+                    "responses": {
+                        "200": _ok_response(
+                            "Observation for review (OBSERVATION_OK).",
+                            "#/components/schemas/ReviewObservationDetailResponse",
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(_REVIEWER_FORBIDDEN_DESCRIPTION),
+                        "404": _error_response("Observation not found."),
+                        "503": _error_response(
+                            "Database, Storage, or authentication service unavailable."
+                        ),
+                    },
+                }
+            },
+            "/v1/review/observations/{uuid}/claim": {
+                "post": _review_action(
+                    "claimReviewObservation",
+                    "Claim a pending Observation for review",
+                    "Claiming an Observation you already hold is a no-op.",
+                    "Observation claimed (OBSERVATION_CLAIMED).",
+                    extra_errors={
+                        "403": (
+                            "Reviewers cannot claim their own Observation "
+                            "(SELF_CLAIM_NOT_ALLOWED), " + _REVIEWER_FORBIDDEN_DESCRIPTION
+                            + " " + _CONSENT_REQUIRED_DESCRIPTION
+                        ),
+                        "409": (
+                            "Another Reviewer holds the Claim (ALREADY_CLAIMED), or the "
+                            "Observation is not pending (INVALID_STATUS_TRANSITION)."
+                        ),
+                    },
+                ),
+            },
+            "/v1/review/observations/{uuid}/unclaim": {
+                "post": _review_action(
+                    "unclaimReviewObservation",
+                    "Release a Claim",
+                    "The claimer may release their Claim; Administrators may release any Claim.",
+                    "Claim released (OBSERVATION_UNCLAIMED).",
+                    extra_errors={
+                        "409": (
+                            "You do not hold the Claim (CLAIM_REQUIRED), or the Observation "
+                            "is not claimed (INVALID_STATUS_TRANSITION)."
+                        ),
+                    },
+                ),
+            },
+            "/v1/review/observations/{uuid}/approve": {
+                "post": _review_action(
+                    "approveReviewObservation",
+                    "Approve a claimed Observation",
+                    "Requires the Claim and a Reviewer-confirmed Taxon: send taxonId "
+                    "or approve an Observation that already has one.",
+                    "Observation approved (OBSERVATION_APPROVED).",
+                    request_schema="#/components/schemas/ReviewApproveRequest",
+                    extra_errors={
+                        "400": (
+                            "No Taxon is linked (TAXON_REQUIRED), or a field is invalid "
+                            "(VALIDATION_ERROR)."
+                        ),
+                        "409": (
+                            "You do not hold the Claim (CLAIM_REQUIRED), or the Observation "
+                            "is not claimed (INVALID_STATUS_TRANSITION)."
+                        ),
+                    },
+                ),
+            },
+            "/v1/review/observations/{uuid}/request-changes": {
+                "post": _review_action(
+                    "requestChangesReviewObservation",
+                    "Return a claimed Observation to the Contributor for changes",
+                    "Requires the Claim and a reason, which the Contributor sees. "
+                    "taxonId optionally links a Taxon.",
+                    "Changes requested (OBSERVATION_CHANGES_REQUESTED).",
+                    request_schema="#/components/schemas/ReviewRequestChangesRequest",
+                    extra_errors={
+                        "400": (
+                            "The reason is missing or blank (REASON_REQUIRED), or a field "
+                            "is invalid (VALIDATION_ERROR)."
+                        ),
+                        "409": (
+                            "You do not hold the Claim (CLAIM_REQUIRED), or the Observation "
+                            "is not claimed (INVALID_STATUS_TRANSITION)."
+                        ),
+                    },
+                ),
+            },
+            "/v1/review/observations/{uuid}/reject": {
+                "post": _review_action(
+                    "rejectReviewObservation",
+                    "Reject a claimed Observation",
+                    "Requires the Claim and a reason.",
+                    "Observation rejected (OBSERVATION_REJECTED).",
+                    request_schema="#/components/schemas/ReviewRejectRequest",
+                    extra_errors={
+                        "400": (
+                            "The reason is missing or blank (REASON_REQUIRED), or a field "
+                            "is invalid (VALIDATION_ERROR)."
+                        ),
+                        "409": (
+                            "You do not hold the Claim (CLAIM_REQUIRED), or the Observation "
+                            "is not claimed (INVALID_STATUS_TRANSITION)."
+                        ),
+                    },
+                ),
+            },
+            "/v1/review/observations/{uuid}/sensitivity": {
+                "put": _review_action(
+                    "setReviewObservationSensitivity",
+                    "Flag or unflag an Observation as sensitive",
+                    "Allowed on any Observation except rejected or withdrawn; no Claim "
+                    "needed. If the Taxon is sensitive by default the Observation stays "
+                    "sensitive; the response returns the resulting isSensitive.",
+                    "Sensitivity updated (OBSERVATION_SENSITIVITY_UPDATED).",
+                    request_schema="#/components/schemas/ReviewSensitivityRequest",
+                    response_schema="#/components/schemas/ReviewSensitivityResultResponse",
+                    extra_errors={
+                        "409": "The Observation is rejected or withdrawn (INVALID_STATUS_TRANSITION).",
+                    },
+                ),
             },
             "/v1/privacy-notice": {
                 "get": {
@@ -1247,6 +1513,133 @@ def build_openapi_spec() -> dict[str, object]:
                 },
                 "UploadedMediaResponse": _envelope_schema(
                     {"$ref": "#/components/schemas/UploadedMedia"}
+                ),
+                "ObservationStatus": {
+                    "type": "string",
+                    "enum": list(OBSERVATION_STATUS_DB_TO_API.values()),
+                },
+                "ReviewObservation": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": list(_REVIEW_OBSERVATION_PROPERTIES),
+                    "properties": dict(_REVIEW_OBSERVATION_PROPERTIES),
+                },
+                "ReviewEvent": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "action",
+                        "reason",
+                        "corrections",
+                        "previousStatus",
+                        "newStatus",
+                        "byMe",
+                        "createdAt",
+                    ],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "claim",
+                                "unclaim",
+                                "approve",
+                                "reject",
+                                "request_changes",
+                                "flag_sensitive",
+                                "unflag_sensitive",
+                            ],
+                        },
+                        "reason": {"type": ["string", "null"]},
+                        "corrections": {
+                            "type": ["object", "null"],
+                            "description": "Taxon or category changes as {field: {from, to}}.",
+                        },
+                        "previousStatus": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/ObservationStatus"},
+                                {"type": "null"},
+                            ]
+                        },
+                        "newStatus": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/ObservationStatus"},
+                                {"type": "null"},
+                            ]
+                        },
+                        "byMe": {"type": "boolean"},
+                        "createdAt": {"type": "string", "format": "date-time"},
+                    },
+                },
+                "ReviewObservationDetail": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": list(_REVIEW_OBSERVATION_DETAIL_PROPERTIES),
+                    "properties": dict(_REVIEW_OBSERVATION_DETAIL_PROPERTIES),
+                },
+                "ReviewQueueResponse": _envelope_schema(
+                    {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/ReviewObservation"},
+                    }
+                ),
+                "ReviewObservationDetailResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ReviewObservationDetail"}
+                ),
+                "ReviewApproveRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "taxonId": {"type": "string", "format": "uuid"},
+                    },
+                },
+                "ReviewRequestChangesRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["reason"],
+                    "properties": {
+                        "reason": dict(_REASON_SCHEMA),
+                        "taxonId": {"type": "string", "format": "uuid"},
+                    },
+                },
+                "ReviewRejectRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["reason"],
+                    "properties": {"reason": dict(_REASON_SCHEMA)},
+                },
+                "ReviewSensitivityRequest": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["isSensitive"],
+                    "properties": {"isSensitive": {"type": "boolean"}},
+                },
+                "ReviewActionResult": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "status"],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "status": {"$ref": "#/components/schemas/ObservationStatus"},
+                    },
+                },
+                "ReviewActionResultResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ReviewActionResult"}
+                ),
+                "ReviewSensitivityResult": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "status", "isSensitive"],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "status": {"$ref": "#/components/schemas/ObservationStatus"},
+                        "isSensitive": {
+                            "type": "boolean",
+                            "description": "Resulting sensitivity; a sensitive-by-default Taxon keeps it true.",
+                        },
+                    },
+                },
+                "ReviewSensitivityResultResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ReviewSensitivityResult"}
                 ),
                 "ErrorResponse": _envelope_schema({"type": "null"}),
             },

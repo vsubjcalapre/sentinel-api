@@ -399,6 +399,34 @@ class SupabaseDatabase:
             raise DatabaseError("Supabase returned an invalid response")
         return result
 
+    def apply_review_action(
+        self,
+        *,
+        operation: str,
+        actor: str,
+        observation_uuid: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Run one Reviewer action in ``apply_review_action`` (v1.0.2.sql).
+
+        The function writes the Observation change, its review_event, and its
+        Audit Log entry in one transaction and returns ``{"outcome": ...}``.
+        """
+        self._validate_non_empty_id(actor, "actor")
+        self._validate_non_empty_id(observation_uuid, "observation_uuid")
+        result = self._rpc(
+            "apply_review_action",
+            {
+                "p_operation": operation,
+                "p_actor": actor,
+                "p_observation_uuid": observation_uuid,
+                "p_payload": dict(payload),
+            },
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("outcome"), str):
+            raise DatabaseError("Supabase returned an invalid response")
+        return result
+
     @staticmethod
     def _extract_storage_paths(result: object) -> list[str]:
         if not isinstance(result, list):

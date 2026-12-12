@@ -543,3 +543,101 @@ def test_other_database_errors_are_not_treated_as_consent_refusals(error):
         db.insert("observation", {"uuid": "obs-1"})
 
     assert not isinstance(raised.value, ConsentRejectedByDatabaseError)
+
+
+# ---- apply_review_action (v1.0.2.sql) ---------------------------------------
+
+
+def test_apply_review_action_calls_the_rpc_with_exact_parameters():
+    seen: list[tuple[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(
+            200,
+            json={"outcome": "changes_requested", "status": "needs_changes"},
+            request=request,
+        )
+
+    result = make_db(handler).apply_review_action(
+        operation="request_changes",
+        actor="acct-reviewer",
+        observation_uuid="obs-1",
+        payload={"reason": "Add a clearer photo.", "taxon_uuid": "taxon-1"},
+    )
+
+    assert result == {"outcome": "changes_requested", "status": "needs_changes"}
+    assert seen == [
+        (
+            "/rest/v1/rpc/apply_review_action",
+            {
+                "p_operation": "request_changes",
+                "p_actor": "acct-reviewer",
+                "p_observation_uuid": "obs-1",
+                "p_payload": {"reason": "Add a clearer photo.", "taxon_uuid": "taxon-1"},
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("body", [None, [], "approved", {"status": "approved"}, {"outcome": 1}])
+def test_apply_review_action_rejects_invalid_rpc_responses(body):
+    db = make_db(lambda req: httpx.Response(200, json=body, request=req))
+
+    with pytest.raises(DatabaseError):
+        db.apply_review_action(
+            operation="claim",
+            actor="acct-reviewer",
+            observation_uuid="obs-1",
+            payload={},
+        )
+
+
+@pytest.mark.parametrize(
+    ("actor", "observation_uuid"),
+    [("", "obs-1"), ("acct-reviewer", ""), ("acct reviewer", "obs-1")],
+)
+def test_apply_review_action_validates_identifiers_before_calling(actor, observation_uuid):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no request expected")
+
+    with pytest.raises(ValueError):
+        make_db(handler).apply_review_action(
+            operation="claim",
+            actor=actor,
+            observation_uuid=observation_uuid,
+            payload={},
+        )
+
+
+def test_apply_review_action_maps_the_consent_refusal_to_a_403_error():
+    db = make_db(lambda req: httpx.Response(403, json=_CONSENT_TRIGGER_ERROR, request=req))
+
+    with pytest.raises(ConsentRejectedByDatabaseError):
+        db.apply_review_action(
+            operation="approve",
+            actor="acct-reviewer",
+            observation_uuid="obs-1",
+            payload={"taxon_uuid": "taxon-1"},
+        )
+
+
+def test_apply_review_action_surfaces_other_errors_as_outages_without_detail():
+    db = make_db(
+        lambda req: httpx.Response(
+            400,
+            json={"code": "22023", "message": "Invalid review fields", "details": None, "hint": None},
+            request=req,
+        )
+    )
+
+    with pytest.raises(DatabaseError) as raised:
+        db.apply_review_action(
+            operation="claim",
+            actor="acct-reviewer",
+            observation_uuid="obs-1",
+            payload={"status": "approved"},
+        )
+
+    assert not isinstance(raised.value, ConsentRejectedByDatabaseError)
+    assert "Invalid review fields" not in str(raised.value)

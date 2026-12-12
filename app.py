@@ -17,7 +17,13 @@ from sentinel_api.ai_analysis import (
     SpeciesSuggestionProvider,
     retry_species_suggestion,
 )
-from sentinel_api.auth import current_user, require_auth, require_current_consent
+from sentinel_api.auth import (
+    UserRole,
+    current_user,
+    require_auth,
+    require_current_consent,
+    require_role,
+)
 from sentinel_api.config import Settings
 from sentinel_api.database import SupabaseDatabase
 from sentinel_api.envelope import make_envelope
@@ -61,6 +67,16 @@ from sentinel_api.public_exploration import (
     list_public_taxa,
     parse_observation_filters,
     parse_pagination,
+)
+from sentinel_api.review import (
+    apply_review,
+    get_review_observation,
+    list_review_queue,
+    parse_approve_request,
+    parse_empty_request,
+    parse_reject_request,
+    parse_request_changes_request,
+    parse_sensitivity_request,
 )
 from sentinel_api.retention_purge import (
     CronSecretNotConfiguredError,
@@ -318,6 +334,97 @@ def create_app(
             observation_uuid=uuid,
         )
         return make_envelope(result, OperationCode.OBSERVATION_WITHDRAWN)
+
+    # Reviewer workflow (issue #11). Reviewers and Administrators only; every
+    # write also needs current Consent. The database function rechecks role,
+    # Consent, Claim, and status, and writes the review_event and Audit Log.
+    reviewer_roles = (UserRole.REVIEWER, UserRole.ADMINISTRATOR)
+
+    def run_review_action(operation: str, uuid: str, payload, op_code: OperationCode):
+        result = apply_review(
+            get_database(),
+            operation=operation,
+            reviewer_uuid=current_user().account_uuid,
+            observation_uuid=uuid,
+            payload=payload,
+        )
+        return make_envelope(result, op_code)
+
+    @v1.get("/review/queue")
+    @require_auth
+    @require_role(*reviewer_roles)
+    def v1_review_queue():
+        queue = list_review_queue(
+            get_database(),
+            get_storage(),
+            reviewer_uuid=current_user().account_uuid,
+            args=request.args,
+        )
+        return make_envelope(queue, OperationCode.REVIEW_QUEUE_LISTED)
+
+    @v1.get("/review/observations/<uuid>")
+    @require_auth
+    @require_role(*reviewer_roles)
+    def v1_review_observation(uuid: str):
+        observation = get_review_observation(
+            get_database(),
+            get_storage(),
+            reviewer_uuid=current_user().account_uuid,
+            observation_uuid=uuid,
+        )
+        return make_envelope(observation, OperationCode.OBSERVATION_OK)
+
+    @v1.post("/review/observations/<uuid>/claim")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_claim(uuid: str):
+        payload = parse_empty_request(request.get_json(silent=True))
+        return run_review_action("claim", uuid, payload, OperationCode.OBSERVATION_CLAIMED)
+
+    @v1.post("/review/observations/<uuid>/unclaim")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_unclaim(uuid: str):
+        payload = parse_empty_request(request.get_json(silent=True))
+        return run_review_action("unclaim", uuid, payload, OperationCode.OBSERVATION_UNCLAIMED)
+
+    @v1.post("/review/observations/<uuid>/approve")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_approve(uuid: str):
+        payload = parse_approve_request(request.get_json(silent=True))
+        return run_review_action("approve", uuid, payload, OperationCode.OBSERVATION_APPROVED)
+
+    @v1.post("/review/observations/<uuid>/request-changes")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_request_changes(uuid: str):
+        payload = parse_request_changes_request(request.get_json(silent=True))
+        return run_review_action(
+            "request_changes", uuid, payload, OperationCode.OBSERVATION_CHANGES_REQUESTED
+        )
+
+    @v1.post("/review/observations/<uuid>/reject")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_reject(uuid: str):
+        payload = parse_reject_request(request.get_json(silent=True))
+        return run_review_action("reject", uuid, payload, OperationCode.OBSERVATION_REJECTED)
+
+    @v1.put("/review/observations/<uuid>/sensitivity")
+    @require_auth
+    @require_role(*reviewer_roles)
+    @require_current_consent
+    def v1_review_sensitivity(uuid: str):
+        payload = parse_sensitivity_request(request.get_json(silent=True))
+        return run_review_action(
+            "set_sensitivity", uuid, payload, OperationCode.OBSERVATION_SENSITIVITY_UPDATED
+        )
 
     @v1.get("/privacy-notice/current")
     @v1.get("/privacy-notice")

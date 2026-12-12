@@ -40,6 +40,26 @@ class ObservationMediaNotReadyError(Exception):
     """Raised when media is unowned, attached elsewhere, or not EXIF-clean."""
 
 
+class ObservationAlreadyClaimedError(Exception):
+    """Raised when another Reviewer already holds the Claim."""
+
+
+class SelfClaimNotAllowedError(Exception):
+    """Raised when a Reviewer tries to claim their own Observation."""
+
+
+class ClaimRequiredError(Exception):
+    """Raised when a Reviewer acts without holding the Observation's Claim."""
+
+
+class ReasonRequiredError(Exception):
+    """Raised when request changes or reject has no reason."""
+
+
+class TaxonRequiredError(Exception):
+    """Raised when approval has no Reviewer-confirmed Taxon."""
+
+
 def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(MissingBearerToken)
     @app.errorhandler(InvalidBearerToken)
@@ -82,6 +102,26 @@ def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(ObservationMediaNotReadyError)
     def handle_observation_media_not_ready(_error):
         return jsonify(make_envelope(None, OperationCode.MEDIA_NOT_READY)), 409
+
+    @app.errorhandler(ObservationAlreadyClaimedError)
+    def handle_already_claimed(_error):
+        return jsonify(make_envelope(None, OperationCode.ALREADY_CLAIMED)), 409
+
+    @app.errorhandler(SelfClaimNotAllowedError)
+    def handle_self_claim(_error):
+        return jsonify(make_envelope(None, OperationCode.SELF_CLAIM_NOT_ALLOWED)), 403
+
+    @app.errorhandler(ClaimRequiredError)
+    def handle_claim_required(_error):
+        return jsonify(make_envelope(None, OperationCode.CLAIM_REQUIRED)), 409
+
+    @app.errorhandler(ReasonRequiredError)
+    def handle_reason_required(_error):
+        return jsonify(make_envelope(None, OperationCode.REASON_REQUIRED)), 400
+
+    @app.errorhandler(TaxonRequiredError)
+    def handle_taxon_required(_error):
+        return jsonify(make_envelope(None, OperationCode.TAXON_REQUIRED)), 400
 
     @app.errorhandler(DatabaseError)
     def handle_database_error(error):

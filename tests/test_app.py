@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from app import create_app
 from sentinel_api.auth import (
     SessionAuthenticationNotConfigured,
@@ -9,6 +11,13 @@ from sentinel_api.auth import (
 )
 from sentinel_api.config import Settings
 from sentinel_api.database import OwnershipConflictError
+from sentinel_api.errors import (
+    ClaimRequiredError,
+    ObservationAlreadyClaimedError,
+    ReasonRequiredError,
+    SelfClaimNotAllowedError,
+    TaxonRequiredError,
+)
 from sentinel_api.operation_codes import OperationCode
 from sentinel_api.storage import StorageError
 
@@ -170,3 +179,32 @@ def test_bearer_session_stub_fails_closed_until_configured():
         pass
     else:
         raise AssertionError("an unconfigured session verifier must fail closed")
+
+
+# ---- Reviewer error handlers --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "op_code"),
+    [
+        (ObservationAlreadyClaimedError, 409, OperationCode.ALREADY_CLAIMED),
+        (SelfClaimNotAllowedError, 403, OperationCode.SELF_CLAIM_NOT_ALLOWED),
+        (ClaimRequiredError, 409, OperationCode.CLAIM_REQUIRED),
+        (ReasonRequiredError, 400, OperationCode.REASON_REQUIRED),
+        (TaxonRequiredError, 400, OperationCode.TAXON_REQUIRED),
+    ],
+)
+def test_reviewer_errors_map_to_their_status_and_operation_code(error, status, op_code):
+    app = make_app()
+
+    @app.get("/test/reviewer-error")
+    def raise_reviewer_error():
+        raise error("private reviewer detail")
+
+    response = app.test_client().get("/test/reviewer-error")
+
+    assert response.status_code == status
+    body = response.get_json()
+    assert body["data"] is None
+    assert body["feedback"]["opCode"] == op_code.value
+    assert "private reviewer detail" not in response.get_data(as_text=True)

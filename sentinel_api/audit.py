@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from enum import Enum
+from types import MappingProxyType
 from typing import Protocol
 from uuid import UUID
 
@@ -67,6 +68,37 @@ class ObservationActionDatabase(Protocol):
         payload: Mapping[str, object],
         media_uuids: Sequence[str] | None,
     ) -> dict[str, object]: ...
+
+
+class ReviewActionDatabase(Protocol):
+    def apply_review_action(
+        self,
+        *,
+        operation: str,
+        actor: str,
+        observation_uuid: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]: ...
+
+
+# Audit Log actions each Reviewer operation may write. The database function
+# writes the entry; set_sensitivity writes flagged or unflagged depending on
+# the resulting sensitivity.
+REVIEW_OPERATION_AUDIT_ACTIONS: Mapping[str, frozenset[AuditAction]] = MappingProxyType(
+    {
+        "claim": frozenset({AuditAction.OBSERVATION_CLAIMED}),
+        "unclaim": frozenset({AuditAction.OBSERVATION_UNCLAIMED}),
+        "approve": frozenset({AuditAction.OBSERVATION_APPROVED}),
+        "request_changes": frozenset({AuditAction.OBSERVATION_CHANGES_REQUESTED}),
+        "reject": frozenset({AuditAction.OBSERVATION_REJECTED}),
+        "set_sensitivity": frozenset(
+            {
+                AuditAction.OBSERVATION_SENSITIVITY_FLAGGED,
+                AuditAction.OBSERVATION_SENSITIVITY_UNFLAGGED,
+            }
+        ),
+    }
+)
 
 
 _OBSERVATION_ACTIONS: Mapping[str, AuditAction] = {
@@ -162,11 +194,33 @@ def apply_audited_observation_action(
     )
 
 
+def apply_audited_review_action(
+    db: ReviewActionDatabase,
+    *,
+    operation: str,
+    actor: str,
+    observation_uuid: str,
+    payload: Mapping[str, object],
+) -> dict[str, object]:
+    """Apply a Reviewer action with its identifier-only Audit Log entry."""
+    if operation not in REVIEW_OPERATION_AUDIT_ACTIONS:
+        raise ValueError("unsupported review audit action")
+    return db.apply_review_action(
+        operation=operation,
+        actor=_validate_uuid(actor, "actor"),
+        observation_uuid=_validate_uuid(observation_uuid, "entity_uuid"),
+        payload=payload,
+    )
+
+
 __all__ = [
+    "REVIEW_OPERATION_AUDIT_ACTIONS",
     "AuditAction",
     "AuditDatabase",
     "AuditEntityType",
     "ObservationActionDatabase",
+    "ReviewActionDatabase",
     "apply_audited_observation_action",
+    "apply_audited_review_action",
     "record_audit_event",
 ]
