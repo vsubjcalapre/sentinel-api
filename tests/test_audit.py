@@ -3,8 +3,10 @@ from __future__ import annotations
 import pytest
 
 from sentinel_api.audit import (
+    REVIEW_OPERATION_AUDIT_ACTIONS,
     AuditAction,
     AuditEntityType,
+    apply_audited_review_action,
     record_audit_event,
 )
 from sentinel_api.database import DatabaseError
@@ -209,3 +211,101 @@ def test_record_audit_event_fails_closed_when_database_insert_fails():
             entity_type=AuditEntityType.PROFILE,
             entity_uuid=ACTOR_UUID,
         )
+
+
+# ---- apply_audited_review_action --------------------------------------------
+
+
+class FakeReviewDatabase:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def apply_review_action(self, **kwargs: object) -> dict[str, object]:
+        self.calls.append(kwargs)
+        return {"outcome": "claimed", "replayed": False, "status": "under_review"}
+
+
+def test_review_operations_match_the_database_function_and_audit_enum():
+    # Operations accepted by apply_review_action in migration v1.0.2.sql.
+    assert set(REVIEW_OPERATION_AUDIT_ACTIONS) == {
+        "claim",
+        "unclaim",
+        "approve",
+        "request_changes",
+        "reject",
+        "set_sensitivity",
+    }
+    written = set().union(*REVIEW_OPERATION_AUDIT_ACTIONS.values())
+    assert written == {
+        AuditAction.OBSERVATION_CLAIMED,
+        AuditAction.OBSERVATION_UNCLAIMED,
+        AuditAction.OBSERVATION_APPROVED,
+        AuditAction.OBSERVATION_CHANGES_REQUESTED,
+        AuditAction.OBSERVATION_REJECTED,
+        AuditAction.OBSERVATION_SENSITIVITY_FLAGGED,
+        AuditAction.OBSERVATION_SENSITIVITY_UNFLAGGED,
+    }
+    # The SQL function writes these exact strings.
+    assert {action.value for action in written} == {
+        "observation.claimed",
+        "observation.unclaimed",
+        "observation.approved",
+        "observation.changes_requested",
+        "observation.rejected",
+        "observation.sensitivity_flagged",
+        "observation.sensitivity_unflagged",
+    }
+
+
+def test_apply_audited_review_action_passes_canonical_uuids_and_payload():
+    db = FakeReviewDatabase()
+
+    result = apply_audited_review_action(
+        db,
+        operation="request_changes",
+        actor=ACTOR_UUID.upper(),
+        observation_uuid=ENTITY_UUID,
+        payload={"reason": "Add a clearer photo."},
+    )
+
+    assert result["outcome"] == "claimed"
+    assert db.calls == [
+        {
+            "operation": "request_changes",
+            "actor": ACTOR_UUID,
+            "observation_uuid": ENTITY_UUID,
+            "payload": {"reason": "Add a clearer photo."},
+        }
+    ]
+
+
+@pytest.mark.parametrize("operation", ["delete", "submit", "withdraw", "", "CLAIM"])
+def test_apply_audited_review_action_rejects_unknown_operations(operation):
+    db = FakeReviewDatabase()
+
+    with pytest.raises(ValueError):
+        apply_audited_review_action(
+            db, operation=operation, actor=ACTOR_UUID, observation_uuid=ENTITY_UUID, payload={}
+        )
+
+    assert db.calls == []
+
+
+@pytest.mark.parametrize(
+    ("actor", "observation_uuid"),
+    [
+        ("reviewer@example.com", ENTITY_UUID),
+        (ACTOR_UUID, "not-a-uuid"),
+        (ACTOR_UUID.replace("-", ""), ENTITY_UUID),
+        (None, ENTITY_UUID),
+    ],
+)
+def test_apply_audited_review_action_rejects_non_uuid_identifiers(actor, observation_uuid):
+    db = FakeReviewDatabase()
+
+    with pytest.raises(ValueError):
+        apply_audited_review_action(
+            db, operation="claim", actor=actor, observation_uuid=observation_uuid, payload={}
+        )
+
+    assert db.calls == []
