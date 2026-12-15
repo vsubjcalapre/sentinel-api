@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 
 from dotenv import load_dotenv
-from flask import Blueprint, Flask, jsonify, request
+from flask import Blueprint, Flask, Response, jsonify, request
 
 from sentinel_api.ai_analysis import (
     AiRateLimiter,
@@ -59,6 +59,9 @@ from sentinel_api.profile import (
     update_profile,
     user_profile_for,
 )
+from sentinel_api.report_audit import record_report_access
+from sentinel_api.report_csv import render_report_csv
+from sentinel_api.reports import get_report, parse_report_query
 from sentinel_api.public_exploration import (
     DEFAULT_OBSERVATIONS_LIMIT,
     DEFAULT_TAXA_LIMIT,
@@ -232,6 +235,25 @@ def create_app(
         if detail is None:
             return jsonify(make_envelope(None, OperationCode.NOT_FOUND)), 404
         return make_envelope(detail, OperationCode.OBSERVATION_OK)
+
+    @v1.get("/reports")
+    @require_auth
+    @require_role(UserRole.ADMINISTRATOR)
+    def v1_reports():
+        date_from, date_to, report_format = parse_report_query(request.args)
+        actor = current_user()
+        summary = get_report(get_database(), date_from, date_to)
+        if report_format == "csv":
+            csv_content = render_report_csv(summary)
+            record_report_access(actor, date_from, date_to, report_format)
+            return Response(
+                csv_content,
+                mimetype="text/csv",
+                headers={"Content-Disposition": "attachment"},
+            )
+
+        record_report_access(actor, date_from, date_to, report_format)
+        return make_envelope(summary, OperationCode.REPORT_GENERATED)
 
     @v1.post("/uploads")
     @require_auth

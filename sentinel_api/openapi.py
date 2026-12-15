@@ -281,6 +281,74 @@ def build_openapi_spec() -> dict[str, object]:
                     },
                 }
             },
+            "/v1/reports": {
+                "get": {
+                    "operationId": "getReports",
+                    "summary": "Generate an Administrator report",
+                    "description": (
+                        "Returns Observation counts by status, category, and month, "
+                        "plus the unsuppressed total Contributor count. Breakdown "
+                        "counts below five are suppressed as <5 by the database."
+                    ),
+                    "tags": ["Administrator"],
+                    "security": [{"BearerAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "date_from",
+                            "in": "query",
+                            "required": True,
+                            "description": "Inclusive start date (YYYY-MM-DD, Asia/Manila).",
+                            "schema": {"type": "string", "format": "date"},
+                        },
+                        {
+                            "name": "date_to",
+                            "in": "query",
+                            "required": True,
+                            "description": "Inclusive end date (YYYY-MM-DD, Asia/Manila).",
+                            "schema": {"type": "string", "format": "date"},
+                        },
+                        {
+                            "name": "format",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": ["json", "csv"],
+                                "default": "json",
+                            },
+                        },
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "ReportSummary JSON or CSV attachment.",
+                            "headers": {
+                                "Content-Disposition": {
+                                    "description": "Present for CSV responses; value is attachment.",
+                                    "schema": {"type": "string"},
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ReportSummaryResponse"
+                                    }
+                                },
+                                "text/csv": {"schema": {"type": "string"}},
+                            },
+                        },
+                        "400": _error_response(
+                            "Invalid or missing report query parameters (VALIDATION_ERROR)."
+                        ),
+                        "401": _error_response("Authentication is required."),
+                        "403": _error_response(
+                            "Only Administrators may generate reports (FORBIDDEN)."
+                        ),
+                        "503": _error_response(
+                            "Database or authentication service unavailable."
+                        ),
+                    },
+                }
+            },
             "/v1/taxa": {
                 "get": {
                     "operationId": "listTaxa",
@@ -1030,6 +1098,76 @@ def build_openapi_spec() -> dict[str, object]:
                 },
                 "HealthResponse": _envelope_schema(
                     {"$ref": "#/components/schemas/HealthData"}
+                ),
+                "ReportCount": {
+                    "oneOf": [
+                        {"type": "integer", "minimum": 0},
+                        {"type": "string", "const": "<5"},
+                    ]
+                },
+                "ReportSummary": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "dateFrom",
+                        "dateTo",
+                        "totalContributors",
+                        "byStatus",
+                        "byCategory",
+                        "byMonth",
+                    ],
+                    "properties": {
+                        "dateFrom": {"type": "string", "format": "date"},
+                        "dateTo": {"type": "string", "format": "date"},
+                        "totalContributors": {"type": "integer", "minimum": 0},
+                        "byStatus": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "pending",
+                                "claimed",
+                                "needs_changes",
+                                "approved",
+                                "rejected",
+                                "withdrawn",
+                            ],
+                            "properties": {
+                                status: {"$ref": "#/components/schemas/ReportCount"}
+                                for status in OBSERVATION_STATUS_DB_TO_API.values()
+                            },
+                        },
+                        "byCategory": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": sorted(WILDLIFE_CATEGORIES),
+                            "properties": {
+                                category: {
+                                    "$ref": "#/components/schemas/ReportCount"
+                                }
+                                for category in sorted(WILDLIFE_CATEGORIES)
+                            },
+                        },
+                        "byMonth": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["month", "count"],
+                                "properties": {
+                                    "month": {
+                                        "type": "string",
+                                        "pattern": r"^\d{4}-(0[1-9]|1[0-2])$",
+                                    },
+                                    "count": {
+                                        "$ref": "#/components/schemas/ReportCount"
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+                "ReportSummaryResponse": _envelope_schema(
+                    {"$ref": "#/components/schemas/ReportSummary"}
                 ),
                 "WildlifeCategory": {
                     "type": "string",

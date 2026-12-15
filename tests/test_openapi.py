@@ -218,6 +218,42 @@ def test_openapi_documents_reviewer_contract():
     assert "ALREADY_CLAIMED" in paths["/v1/review/observations/{uuid}/claim"]["post"]["responses"]["409"]["description"]
     assert schemas["ReviewRejectRequest"]["required"] == ["reason"]
     assert schemas["ReviewRequestChangesRequest"]["properties"]["reason"]["maxLength"] == 1000
+
+
+def test_openapi_documents_administrator_reports_contract():
+    document = create_app(Settings.from_environment({})).test_client().get(
+        "/v1/openapi.json"
+    ).get_json()
+    report = document["paths"]["/v1/reports"]["get"]
+    schemas = document["components"]["schemas"]
+
+    assert report["security"] == [{"BearerAuth": []}]
+    assert [parameter["name"] for parameter in report["parameters"]] == [
+        "date_from",
+        "date_to",
+        "format",
+    ]
+    assert [parameter["required"] for parameter in report["parameters"]] == [
+        True,
+        True,
+        False,
+    ]
+    assert report["parameters"][2]["schema"]["enum"] == ["json", "csv"]
+    assert {"200", "400", "401", "403", "503"} <= set(report["responses"])
+    assert report["responses"]["200"]["content"]["text/csv"]["schema"]["type"] == "string"
+    assert schemas["ReportSummary"]["required"] == [
+        "dateFrom",
+        "dateTo",
+        "totalContributors",
+        "byStatus",
+        "byCategory",
+        "byMonth",
+    ]
+    assert schemas["ReportSummary"]["properties"]["totalContributors"] == {
+        "type": "integer",
+        "minimum": 0,
+    }
+    assert schemas["ReportCount"]["oneOf"][1]["const"] == "<5"
     assert schemas["ObservationStatus"]["enum"] == [
         "pending", "claimed", "needs_changes", "approved", "rejected", "withdrawn"
     ]
