@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import csv
 from datetime import date
+from io import StringIO
 
 import pytest
 
@@ -27,8 +29,9 @@ ACCOUNTS = {
 
 
 class FakeDatabase:
-    def __init__(self) -> None:
+    def __init__(self, report_rows=REPORT_ROWS) -> None:
         self.report_ranges: list[tuple[date, date]] = []
+        self.report_rows = report_rows
 
     def get_by_uuid(self, table: str, account_uuid: str):
         assert table == "profile"
@@ -45,7 +48,7 @@ class FakeDatabase:
 
     def report_observation_counts(self, date_from: date, date_to: date):
         self.report_ranges.append((date_from, date_to))
-        return REPORT_ROWS
+        return self.report_rows
 
 
 def _verifier(token: str) -> Session | None:
@@ -55,8 +58,8 @@ def _verifier(token: str) -> Session | None:
     return Session(access_token=token, account_uuid=account[0])
 
 
-def _make_client():
-    database = FakeDatabase()
+def _make_client(report_rows=REPORT_ROWS):
+    database = FakeDatabase(report_rows)
     app = create_app(Settings(), verifier=_verifier, db=database)
     return app.test_client(), database
 
@@ -206,4 +209,74 @@ def test_csv_format_calls_renderer_and_records_csv_access(monkeypatch):
     assert database.report_ranges == [(date(2026, 1, 1), date(2026, 1, 31))]
     assert access_records == [
         ("admin-account", date(2026, 1, 1), date(2026, 1, 31), "csv")
+    ]
+
+
+def test_raw_small_breakdown_counts_are_suppressed_in_json_response_and_csv(monkeypatch):
+    rows = [
+        {"dimension": "status", "bucket": bucket, "observationCount": count}
+        for bucket, count in (
+            ("pending", 0),
+            ("claimed", 1),
+            ("needs_changes", 2),
+            ("approved", 4),
+            ("rejected", 5),
+            ("withdrawn", "6"),
+        )
+    ]
+    rows.extend(
+        {"dimension": "category", "bucket": bucket, "observationCount": count}
+        for bucket, count in (
+            ("bird", 0),
+            ("mammal", 1),
+            ("reptile", 2),
+            ("amphibian", 3),
+            ("insect", 4),
+            ("other", 5),
+        )
+    )
+    rows.extend(
+        [
+            {"dimension": "month", "bucket": "2026-01", "observationCount": 4},
+            {"dimension": "month", "bucket": "2026-02", "observationCount": 5},
+            {"dimension": "total", "bucket": "contributors", "observationCount": 3},
+        ]
+    )
+
+    client, database = _make_client(rows)
+    monkeypatch.setattr(app_module, "record_report_access", lambda *args: None)
+    query = "date_from=2026-01-01&date_to=2026-02-28"
+    json_response = client.get(f"/v1/reports?{query}", headers=_auth())
+    assert json_response.status_code == 200
+    json_body = json_response.get_json()
+    assert json_body["feedback"]["opCode"] == OperationCode.REPORT_GENERATED.value
+    summary = json_body["data"]
+    assert summary["totalContributors"] == 3
+    assert summary["byStatus"] == {
+        "pending": "<5", "claimed": "<5", "needs_changes": "<5",
+        "approved": "<5", "rejected": 5, "withdrawn": 6,
+    }
+    assert summary["byCategory"] == {
+        "bird": "<5", "mammal": "<5", "reptile": "<5",
+        "amphibian": "<5", "insect": "<5", "other": 5,
+    }
+    assert summary["byMonth"] == [
+        {"month": "2026-01", "count": "<5"},
+        {"month": "2026-02", "count": 5},
+    ]
+
+    csv_response = client.get(f"/v1/reports?{query}&format=csv", headers=_auth())
+    assert csv_response.status_code == 200
+    assert csv_response.mimetype == "text/csv"
+    csv_rows = list(csv.reader(StringIO(csv_response.get_data(as_text=True))))
+    assert ["status", "pending", "<5"] in csv_rows
+    assert ["status", "approved", "<5"] in csv_rows
+    assert ["status", "rejected", "5"] in csv_rows
+    assert ["category", "insect", "<5"] in csv_rows
+    assert ["category", "other", "5"] in csv_rows
+    assert ["month", "2026-01", "<5"] in csv_rows
+    assert ["month", "2026-02", "5"] in csv_rows
+    assert database.report_ranges == [
+        (date(2026, 1, 1), date(2026, 2, 28)),
+        (date(2026, 1, 1), date(2026, 2, 28)),
     ]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 
@@ -103,6 +104,36 @@ def test_not_found_response_uses_envelope():
 
     assert response.status_code == 404
     assert response.get_json()["feedback"]["opCode"] == OperationCode.NOT_FOUND.value
+
+
+def test_every_registered_v1_operation_returns_json_envelope_or_raw_openapi():
+    app = create_app(Settings.from_environment({}))
+    client = app.test_client()
+    uuid = "11111111-1111-4111-8111-111111111111"
+    path_parameter = re.compile(r"<(?:[^:>]+:)?([^>]+)>")
+
+    operations = {
+        (rule.rule, method)
+        for rule in app.url_map.iter_rules()
+        if rule.rule.startswith("/v1/")
+        for method in (rule.methods or set()) - {"HEAD", "OPTIONS"}
+    }
+    assert operations
+
+    for rule, method in sorted(operations):
+        path = path_parameter.sub(uuid, rule)
+        response = client.open(path, method=method)
+        if path == "/v1/openapi.json":
+            assert response.status_code == 200
+            assert response.mimetype == "application/json"
+            assert response.get_json()["openapi"] == "3.1.0"
+            continue
+
+        assert response.mimetype == "application/json", f"{method} {path}"
+        body = response.get_json()
+        assert isinstance(body, dict), f"{method} {path}"
+        assert set(body) == {"data", "feedback"}, f"{method} {path}: {body}"
+        assert set(body["feedback"]) == {"opCode", "message"}, f"{method} {path}"
 
 
 def test_contributor_observation_routes_require_authentication():

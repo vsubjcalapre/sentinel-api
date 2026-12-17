@@ -308,12 +308,30 @@ DETAIL_KEYS = QUEUE_KEYS | {
 }
 # Account ids and emails must never appear in Reviewer responses.
 PRIVATE_VALUES = (AUTHOR, AUTHOR2, REVIEWER2, ADMIN, "@", "createdBy", "claimedBy\"")
+PRIVATE_KEYS = {
+    "createdBy", "claimedBy", "contributorId", "contributor_id",
+    "accountUuid", "account_uuid", "authUserId", "auth_user_id",
+    "email", "emailAddress", "email_address", "userId", "user_id",
+    "contributorHistory", "contributor_history",
+}
 
 
 def _assert_no_private_values(response) -> None:
     text = response.get_data(as_text=True)
     for value in PRIVATE_VALUES:
         assert value not in text, value
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            forbidden = PRIVATE_KEYS & set(value)
+            assert not forbidden, forbidden
+            for nested in value.values():
+                visit(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                visit(nested)
+
+    visit(response.get_json())
 
 
 # ---- GET /v1/review/queue ------------------------------------------------------
@@ -678,3 +696,138 @@ def test_sensitivity_route_accepts_only_put():
     response = _write(client, "post", "sensitivity", {"isSensitive": True})
 
     assert response.status_code == 405
+
+
+def test_claim_competition_needs_changes_and_contributor_resubmission_api_flow():
+    """Exercise API orchestration with a stateful RPC-contract fake.
+
+    The fake models persistence between requests; this verifies route/service
+    integration, not the PostgreSQL function implementation.
+    """
+
+    class StatefulDatabase(FakeDatabase):
+        def __init__(self):
+            super().__init__()
+            self.contributor_calls: list[dict[str, Any]] = []
+
+        def apply_review_action(self, **kwargs):
+            self.review_calls.append(kwargs)
+            row = next(
+                row for row in self.tables["observation"]
+                if row["uuid"] == kwargs["observation_uuid"]
+            )
+            operation = kwargs["operation"]
+            actor = kwargs["actor"]
+            if operation == "claim":
+                if row["createdBy"] == actor:
+                    return {"outcome": "self_claim"}
+                if row["status"] == "claimed":
+                    return {"outcome": "already_claimed"}
+                if row["status"] != "pending":
+                    return {"outcome": "invalid_status"}
+                row["status"] = "claimed"
+                row["claimedBy"] = actor
+                return {"outcome": "claimed", "status": "under_review"}
+
+            if row["status"] != "claimed" or row["claimedBy"] != actor:
+                return {"outcome": "claim_required"}
+            if operation == "request_changes":
+                row["status"] = "needs_changes"
+                row["claimedBy"] = None
+                self.tables["review_event"].append(
+                    {
+                        "observationUuid": row["uuid"],
+                        "action": "request_changes",
+                        "reason": kwargs["payload"]["reason"],
+                        "corrections": None,
+                        "previousStatus": "claimed",
+                        "newStatus": "needs_changes",
+                        "createdBy": actor,
+                        "createdAt": "2026-12-07T00:00:00+00:00",
+                    }
+                )
+                return {"outcome": "changes_requested", "status": "needs_changes"}
+            raise AssertionError(f"unexpected transition in test: {operation}")
+
+        def apply_contributor_observation_action(self, **kwargs):
+            self.contributor_calls.append(kwargs)
+            row = next(
+                row for row in self.tables["observation"]
+                if row["uuid"] == kwargs["observation_uuid"]
+            )
+            if row["createdBy"] != kwargs["actor"]:
+                return {"outcome": "not_found"}
+            if row["status"] != "needs_changes":
+                return {"outcome": "invalid_status"}
+            row.update(kwargs["payload"])
+            row["isSensitive"] = kwargs["payload"].get("is_sensitive", row["isSensitive"])
+            row["status"] = "pending"
+            return {"outcome": "updated", "removedStoragePaths": []}
+
+    db = StatefulDatabase()
+
+    def verifier(token: str) -> Session | None:
+        accounts = {"reviewer": REVIEWER, "reviewer2": REVIEWER2, "author": AUTHOR, "author2": AUTHOR2}
+        account = accounts.get(token)
+        return Session(access_token=token, account_uuid=account) if account else None
+
+    client = create_app(
+        Settings(), verifier=verifier, db=db, storage=FakeStorage()
+    ).test_client()
+
+    claim = client.post(f"/v1/review/observations/{OBS_OLD}/claim", headers=_auth())
+    assert claim.status_code == 200
+    assert claim.get_json()["data"] == {"id": OBS_OLD, "status": "claimed"}
+    assert db.tables["observation"][[r["uuid"] for r in db.tables["observation"]].index(OBS_OLD)]["claimedBy"] == REVIEWER
+
+    competing_claim = client.post(
+        f"/v1/review/observations/{OBS_OLD}/claim", headers=_auth("reviewer2")
+    )
+    assert competing_claim.status_code == 409
+    assert competing_claim.get_json()["data"] is None
+    assert competing_claim.get_json()["feedback"]["opCode"] == OperationCode.ALREADY_CLAIMED.value
+
+    wrong_reviewer_decision = client.post(
+        f"/v1/review/observations/{OBS_OLD}/request-changes",
+        json={"reason": "Add context"},
+        headers=_auth("reviewer2"),
+    )
+    assert wrong_reviewer_decision.status_code == 409
+    assert wrong_reviewer_decision.get_json()["feedback"]["opCode"] == OperationCode.CLAIM_REQUIRED.value
+
+    requested = client.post(
+        f"/v1/review/observations/{OBS_OLD}/request-changes",
+        json={"reason": "Add context"},
+        headers=_auth(),
+    )
+    assert requested.status_code == 200
+    assert requested.get_json()["data"] == {"id": OBS_OLD, "status": "needs_changes"}
+
+    before_update_calls = len(db.contributor_calls)
+    wrong_owner = client.patch(
+        f"/v1/me/observations/{OBS_OLD}",
+        json={"isSensitive": True},
+        headers=_auth("author2"),
+    )
+    assert wrong_owner.status_code == 404
+    assert wrong_owner.get_json()["feedback"]["opCode"] == OperationCode.NOT_FOUND.value
+    assert len(db.contributor_calls) == before_update_calls
+
+    resubmitted = client.patch(
+        f"/v1/me/observations/{OBS_OLD}",
+        json={"isSensitive": True},
+        headers=_auth("author"),
+    )
+    assert resubmitted.status_code == 200
+    assert resubmitted.get_json()["data"]["status"] == "pending"
+    assert resubmitted.get_json()["data"]["isSensitive"] is True
+    assert db.contributor_calls[-1]["actor"] == AUTHOR
+    assert db.contributor_calls[-1]["observation_uuid"] == OBS_OLD
+
+    detail = client.get(f"/v1/review/observations/{OBS_OLD}", headers=_auth())
+    assert detail.status_code == 200
+    assert detail.get_json()["data"]["status"] == "pending"
+    assert any(
+        event["action"] == "request_changes" and event["reason"] == "Add context"
+        for event in detail.get_json()["data"]["reviewHistory"]
+    )

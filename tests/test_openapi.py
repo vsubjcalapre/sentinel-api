@@ -36,8 +36,12 @@ def test_openapi_paths_match_registered_v1_routes_and_exclude_legacy_alias():
     document = app.test_client().get("/v1/openapi.json").get_json()
 
     expected_paths: dict[str, set[str]] = {}
+    internal_routes: set[str] = set()
     for rule in app.url_map.iter_rules():
-        if not rule.rule.startswith("/v1/") or rule.rule.startswith("/v1/internal/"):
+        if not rule.rule.startswith("/v1/"):
+            continue
+        if rule.rule.startswith("/v1/internal/"):
+            internal_routes.add(rule.rule)
             continue
         openapi_path = _flask_rule_to_openapi_path(rule.rule)
         methods = {
@@ -57,6 +61,106 @@ def test_openapi_paths_match_registered_v1_routes_and_exclude_legacy_alias():
     assert "/v1/openapi.json" in documented_paths
     assert "/api/health" not in documented_paths
     assert "/v1/internal/retention-purge" not in documented_paths
+    assert internal_routes == {"/v1/internal/retention-purge"}
+
+
+def test_every_documented_operation_has_a_success_schema_and_valid_security_references():
+    app = create_app(Settings.from_environment({}))
+    document = app.test_client().get("/v1/openapi.json").get_json()
+    paths = document["paths"]
+    schemas = document["components"]["schemas"]
+
+    # Verify method parity independently from path parity, then validate each
+    # operation's successful response and its public/protected designation.
+    registered: dict[tuple[str, str], set[str]] = {}
+    for rule in app.url_map.iter_rules():
+        if not rule.rule.startswith("/v1/") or rule.rule.startswith("/v1/internal/"):
+            continue
+        path = _flask_rule_to_openapi_path(rule.rule)
+        for method in (rule.methods or set()) - {"HEAD", "OPTIONS"}:
+            registered.setdefault((path, method.lower()), set()).add(rule.rule)
+
+    documented = {
+        (path, method)
+        for path, operations in paths.items()
+        for method in operations
+    }
+    assert documented == set(registered)
+
+    protected_operations = {
+        ("/v1/reports", "get"),
+        ("/v1/uploads", "post"),
+        ("/v1/observations", "post"),
+        ("/v1/me/observations", "get"),
+        ("/v1/me/observations/{uuid}", "get"),
+        ("/v1/me/observations/{uuid}", "patch"),
+        ("/v1/observations/{uuid}", "patch"),
+        ("/v1/observations/{uuid}/withdraw", "post"),
+        ("/v1/review/queue", "get"),
+        ("/v1/review/observations/{uuid}", "get"),
+        ("/v1/review/observations/{uuid}/claim", "post"),
+        ("/v1/review/observations/{uuid}/unclaim", "post"),
+        ("/v1/review/observations/{uuid}/approve", "post"),
+        ("/v1/review/observations/{uuid}/request-changes", "post"),
+        ("/v1/review/observations/{uuid}/reject", "post"),
+        ("/v1/review/observations/{uuid}/sensitivity", "put"),
+        ("/v1/me", "get"),
+        ("/v1/me", "patch"),
+        ("/v1/me/consent", "post"),
+        ("/v1/uploads/{uuid}/complete", "post"),
+        ("/v1/me/observations/{uuid}/ai/retry", "post"),
+    }
+    assert protected_operations <= documented
+
+    for path, operations in paths.items():
+        for method, operation in operations.items():
+            assert "responses" in operation, f"{method.upper()} {path} has no responses"
+            assert "200" in operation["responses"] or "201" in operation["responses"], (
+                f"{method.upper()} {path} has no documented successful response"
+            )
+            # OpenAPI defaults to public access when security is omitted; an
+            # explicit empty list has the same meaning. Both are valid.
+            if (path, method) in protected_operations:
+                assert operation.get("security") == [{"BearerAuth": []}], (
+                    f"{method.upper()} {path} must require bearer authentication"
+                )
+            else:
+                assert operation.get("security", []) == [], (
+                    f"{method.upper()} {path} must remain public"
+                )
+            for requirement in operation.get("security", []):
+                assert set(requirement) <= set(document["components"]["securitySchemes"])
+
+            for status_code, response_spec in operation["responses"].items():
+                if status_code in {"200", "201"}:
+                    continue
+                error_content = response_spec.get("content", {})
+                assert set(error_content) == {"application/json"}, (
+                    f"{method.upper()} {path} {status_code} must be JSON"
+                )
+                assert error_content["application/json"]["schema"] == {
+                    "$ref": "#/components/schemas/ErrorResponse"
+                }, f"{method.upper()} {path} {status_code} must use ErrorResponse"
+
+            success = operation.get("responses", {}).get("200") or operation["responses"]["201"]
+            content = success.get("content", {})
+            if path == "/v1/openapi.json":
+                assert content["application/json"]["schema"] == {"type": "object"}
+                continue
+            if "text/csv" in content:
+                assert content["text/csv"]["schema"]["type"] == "string"
+            json_schema = content.get("application/json", {}).get("schema")
+            assert isinstance(json_schema, dict), f"{method.upper()} {path} has no JSON schema"
+            assert "$ref" in json_schema, f"{method.upper()} {path} must reference its response schema"
+            response_name = json_schema["$ref"].rsplit("/", 1)[-1]
+            response_schema = schemas[response_name]
+            assert response_schema.get("required") == ["data", "feedback"], (
+                f"{method.upper()} {path} response must use the standard envelope"
+            )
+            assert set(response_schema.get("properties", {})) == {"data", "feedback"}
+            assert response_schema["properties"]["feedback"] == {
+                "$ref": "#/components/schemas/Feedback"
+            }
 
 
 def test_openapi_components_define_envelope_operation_codes_and_bearer_auth():
