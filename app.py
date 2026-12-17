@@ -349,6 +349,7 @@ def create_app(
 
     @v1.post("/observations/<uuid>/withdraw")
     @require_auth
+    @require_current_consent
     def v1_withdraw_my_observation(uuid: str):
         result = withdraw_my_observation(
             get_database(),

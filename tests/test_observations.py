@@ -12,6 +12,7 @@ from sentinel_api.media import UnsupportedMediaTypeError
 from sentinel_api.errors import (
     ObservationConflictError,
     ObservationInvalidStatusError,
+    ObservationMediaNotReadyError,
     ValidationError,
 )
 from sentinel_api.jwt_verifier import Session
@@ -52,6 +53,47 @@ def test_create_observation_request_accepts_web_and_mobile_note_fields():
     assert fields["habitat_notes"] == "Mangrove"
     assert fields["behavior_notes"] == "Foraging"
     assert media_ids == [media_uuid]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_taxon"),
+    [
+        ({"taxonId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"}, "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+        ({"claimedName": "Kingfisher"}, None),
+    ],
+)
+def test_create_observation_accepts_optional_taxon_or_claimed_name(extra, expected_taxon):
+    body = {
+        "clientUuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "wildlifeCategory": "bird",
+        "observedOn": "2020-01-02",
+        "exactLocation": {"latitude": 10.1, "longitude": 124.8},
+        "isSensitive": False,
+        "mediaIds": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+        **extra,
+    }
+
+    _, values, _ = parse_create_observation_request(body)
+
+    assert values["taxon_uuid"] == expected_taxon
+    if "claimedName" in extra:
+        assert values["claimed_common_name"] == "Kingfisher"
+
+
+def test_create_observation_rejects_taxon_and_claimed_name_together():
+    with pytest.raises(ValidationError, match="choose a Taxon or a Claimed Name"):
+        parse_create_observation_request(
+            {
+                "clientUuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "wildlifeCategory": "bird",
+                "observedOn": "2020-01-02",
+                "exactLocation": {"latitude": 10.1, "longitude": 124.8},
+                "isSensitive": False,
+                "mediaIds": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+                "taxonId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                "claimedName": "Kingfisher",
+            }
+        )
 
 
 def test_update_observation_requires_at_least_one_field():
@@ -139,6 +181,54 @@ def test_submit_rejects_client_uuid_owned_by_another_account():
             ai_provider=None,
             ai_rate_limiter=DatabaseAiRateLimiter(),
         )
+
+
+def test_submit_rejects_media_not_owned_by_contributor_before_lifecycle_write():
+    account_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    client_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    media_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+    class OtherContributorMediaDb:
+        def __init__(self):
+            self.media_filters = None
+            self.lifecycle_calls = 0
+
+        def get_by_uuid(self, table, row_uuid, **_kwargs):
+            assert table == "observation"
+            assert row_uuid == client_uuid
+            return None
+
+        def list_page(self, table, *, filters, **_kwargs):
+            assert table == "observation_media"
+            self.media_filters = filters
+            # The server-side owner filter correctly makes another account's
+            # media indistinguishable from a missing media reference.
+            return []
+
+        def apply_contributor_observation_action(self, **_kwargs):
+            self.lifecycle_calls += 1
+            raise AssertionError("invalid media must be rejected before any write")
+
+    db = OtherContributorMediaDb()
+
+    with pytest.raises(ObservationMediaNotReadyError):
+        submit_observation(
+            db,
+            storage=None,
+            account_uuid=account_uuid,
+            client_uuid=client_uuid,
+            payload={},
+            media_uuids=[media_uuid],
+            ai_provider=None,
+            ai_rate_limiter=DatabaseAiRateLimiter(),
+        )
+
+    assert [(item.column, item.operator, item.value) for item in db.media_filters] == [
+        ("uuid", "in", [media_uuid]),
+        ("createdBy", "eq", account_uuid),
+        ("archivedAt", "is", None),
+    ]
+    assert db.lifecycle_calls == 0
 
 
 def test_my_observation_reads_apply_owner_and_archive_filters(monkeypatch):
@@ -244,6 +334,105 @@ def test_withdraw_maps_database_status_conflict_to_lifecycle_error():
             account_uuid="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             observation_uuid="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         )
+
+
+@pytest.mark.parametrize("consent_notice_uuid", [None, "old-notice"])
+def test_withdraw_endpoint_requires_current_consent(consent_notice_uuid):
+    account_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+    class UnconsentedDb:
+        def __init__(self):
+            self.lifecycle_calls = 0
+
+        def get_by_uuid(self, table, row_uuid):
+            assert table == "profile"
+            assert row_uuid == account_uuid
+            return {
+                "role": "contributor",
+                "displayName": "Field contributor",
+                "consentNoticeUuid": consent_notice_uuid,
+                "consentGivenAt": None if consent_notice_uuid is None else "2025-01-01T00:00:00Z",
+                "licenseAcceptedAt": None if consent_notice_uuid is None else "2025-01-01T00:00:00Z",
+                "archivedAt": None,
+            }
+
+        def current_privacy_notice_uuid(self):
+            return "current-notice"
+
+        def apply_contributor_observation_action(self, **_kwargs):
+            self.lifecycle_calls += 1
+            raise AssertionError("Consent must be checked before withdrawal")
+
+    db = UnconsentedDb()
+    app = create_app(
+        Settings.from_environment({}),
+        verifier=lambda token: Session(account_uuid=account_uuid, access_token=token)
+        if token == "valid-token"
+        else None,
+        db=db,
+    )
+
+    response = app.test_client().post(
+        "/v1/observations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/withdraw",
+        headers={"Authorization": "Bearer valid-token"},
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["feedback"]["opCode"] == OperationCode.CONSENT_REQUIRED.value
+    assert db.lifecycle_calls == 0
+
+
+@pytest.mark.parametrize("notice_uuid", [None, "outdated-notice"])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("post", "/v1/observations"),
+        ("patch", "/v1/observations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        ("post", "/v1/observations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/withdraw"),
+        ("post", "/v1/uploads"),
+        ("post", "/v1/uploads/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/complete"),
+        ("post", "/v1/me/observations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/ai/retry"),
+    ],
+)
+def test_all_contributor_write_routes_block_missing_or_stale_consent(method, path, notice_uuid):
+    account_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+    class ConsentGateDb:
+        def get_by_uuid(self, table, row_uuid):
+            assert table == "profile" and row_uuid == account_uuid
+            current = notice_uuid is not None
+            return {
+                "role": "contributor",
+                "displayName": "Field contributor",
+                "consentNoticeUuid": notice_uuid,
+                "consentGivenAt": "2026-01-01T00:00:00Z" if current else None,
+                "licenseAcceptedAt": "2026-01-01T00:00:00Z" if current else None,
+                "archivedAt": None,
+            }
+
+        def current_privacy_notice_uuid(self):
+            return "current-notice"
+
+    app = create_app(
+        Settings.from_environment({}),
+        verifier=lambda token: Session(account_uuid=account_uuid, access_token=token),
+        db=ConsentGateDb(),
+    )
+
+    response = app.test_client().open(
+        path,
+        method=method.upper(),
+        headers={"Authorization": "Bearer valid-token"},
+    )
+
+    assert response.status_code == 403, f"{method.upper()} {path}"
+    assert response.get_json() == {
+        "data": None,
+        "feedback": {
+            "opCode": OperationCode.CONSENT_REQUIRED.value,
+            "message": "Current Contributor Consent is required.",
+        },
+    }
 
 
 def test_observation_attachment_sanitizes_unprocessed_media_once():

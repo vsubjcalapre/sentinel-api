@@ -157,7 +157,8 @@ def _parse_count(value: object, *, allow_suppression: bool) -> ThresholdedCount:
     if isinstance(value, bool):
         raise DatabaseError("Supabase returned an invalid report count")
     if isinstance(value, int) and value >= 0:
-        return value
+        return "<5" if allow_suppression and value < 5 else value
     if isinstance(value, str) and value.isdecimal():
-        return int(value)
+        parsed = int(value)
+        return "<5" if allow_suppression and parsed < 5 else parsed
     raise DatabaseError("Supabase returned an invalid report count")

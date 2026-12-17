@@ -149,6 +149,30 @@ class FakeStorage:
         return result
 
 
+_PUBLIC_FORBIDDEN_KEYS = {
+    "exactLocation", "exact_location", "createdBy", "created_by",
+    "contributorId", "contributor_id", "accountUuid", "account_uuid",
+    "internalContributorId", "internal_contributor_id", "userId", "user_id",
+    "authUserId", "auth_user_id", "email", "emailAddress", "email_address",
+    "aiAnalysis", "ai_analysis", "reviewHistory", "review_history",
+    "claimedBy", "claimed_by", "locationAccuracyM", "storagePath",
+}
+
+
+def _assert_no_private_json(value: object, *, private_values: Sequence[str] = ()) -> None:
+    if isinstance(value, Mapping):
+        forbidden = _PUBLIC_FORBIDDEN_KEYS & set(value)
+        assert not forbidden, forbidden
+        for nested in value.values():
+            _assert_no_private_json(nested, private_values=private_values)
+    elif isinstance(value, list):
+        for nested in value:
+            _assert_no_private_json(nested, private_values=private_values)
+    elif isinstance(value, str):
+        for private_value in private_values:
+            assert private_value not in value
+
+
 def make_client(
     tables: Mapping[str, list[dict[str, object]]] | None = None,
     *,
@@ -443,6 +467,14 @@ def test_list_observations_projects_public_fields_and_enforces_privacy_invariant
 
     assert response.status_code == 200
     payload = response.get_json()
+    _assert_no_private_json(
+        payload,
+        private_values=(
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2",
+            "Secret AI",
+        ),
+    )
     assert payload["feedback"] == {
         "opCode": OperationCode.OBSERVATIONS_LISTED.value,
         "message": "Observations retrieved.",
@@ -595,7 +627,16 @@ def test_get_observation_detail_returns_notes_ordered_stripped_photos_and_enforc
     )
 
     assert response.status_code == 200
-    assert response.get_json() == {
+    detail_payload = response.get_json()
+    _assert_no_private_json(
+        detail_payload,
+        private_values=(
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+            "Secret AI",
+            "UNSTRIPPED",
+        ),
+    )
+    assert detail_payload == {
         "data": {
             "id": "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
             "taxon": {
