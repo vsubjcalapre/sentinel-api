@@ -21,6 +21,7 @@ REPORT_ROWS = [
 
 ACCOUNTS = {
     "admin-token": ("admin-account", "administrator"),
+    "admin-uuid-token": ("11111111-1111-4111-8111-111111111111", "administrator"),
     "reviewer-token": ("reviewer-account", "reviewer"),
     "contributor-token": ("contributor-account", "contributor"),
 }
@@ -29,11 +30,13 @@ ACCOUNTS = {
 class FakeDatabase:
     def __init__(self) -> None:
         self.report_ranges: list[tuple[date, date]] = []
+        self.audit_rows: list[dict[str, object]] = []
 
     def get_by_uuid(self, table: str, account_uuid: str):
         assert table == "profile"
         role = {
             "admin-account": "administrator",
+            "11111111-1111-4111-8111-111111111111": "administrator",
             "reviewer-account": "reviewer",
             "contributor-account": "contributor",
         }[account_uuid]
@@ -46,6 +49,12 @@ class FakeDatabase:
     def report_observation_counts(self, date_from: date, date_to: date):
         self.report_ranges.append((date_from, date_to))
         return REPORT_ROWS
+
+    def insert(self, table: str, row: dict[str, object]) -> dict[str, object]:
+        assert table == "audit_log"
+        stored = dict(row)
+        self.audit_rows.append(stored)
+        return stored
 
 
 def _verifier(token: str) -> Session | None:
@@ -206,4 +215,55 @@ def test_csv_format_calls_renderer_and_records_csv_access(monkeypatch):
     assert database.report_ranges == [(date(2026, 1, 1), date(2026, 1, 31))]
     assert access_records == [
         ("admin-account", date(2026, 1, 1), date(2026, 1, 31), "csv")
+    ]
+
+
+def test_reports_json_records_report_viewed_audit_without_stubs():
+    client, database = _make_client()
+
+    response = client.get(
+        "/v1/reports?date_from=2026-01-01&date_to=2026-01-31",
+        headers=_auth("admin-uuid-token"),
+    )
+
+    assert response.status_code == 200
+    assert _op_code(response) == OperationCode.REPORT_GENERATED.value
+    assert database.audit_rows == [
+        {
+            "action": "report.viewed",
+            "entityType": "report",
+            "entityUuid": None,
+            "createdBy": "11111111-1111-4111-8111-111111111111",
+        }
+    ]
+
+
+def test_reports_csv_renders_csv_and_records_report_exported_audit_without_stubs():
+    client, database = _make_client()
+
+    response = client.get(
+        "/v1/reports?date_from=2026-01-01&date_to=2026-01-31&format=csv",
+        headers=_auth("admin-uuid-token"),
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "text/csv"
+    assert response.headers["Content-Disposition"] == "attachment"
+    lines = response.get_data(as_text=True).splitlines()
+    assert lines[0] == "section,bucket,count"
+    assert "range,date_from,2026-01-01" in lines
+    assert "range,date_to,2026-01-31" in lines
+    assert "total,contributors,3" in lines
+    assert "status,pending,<5" in lines
+    assert "status,approved,12" in lines
+    assert "category,bird,8" in lines
+    assert "category,other,<5" in lines
+    assert "month,2026-01,<5" in lines
+    assert database.audit_rows == [
+        {
+            "action": "report.exported",
+            "entityType": "report",
+            "entityUuid": None,
+            "createdBy": "11111111-1111-4111-8111-111111111111",
+        }
     ]
